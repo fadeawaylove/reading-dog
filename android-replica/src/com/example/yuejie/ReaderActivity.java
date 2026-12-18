@@ -91,9 +91,8 @@ public final class ReaderActivity extends Activity implements ReaderSurface.Host
    comments.applyCached(data);chapters.put(index,data);layouts.put(index,layout);int page=layout.locate(requested);anchor=layout.anchorForPage(page);if(bookPages!=null)bookPages.record(data.optString("id"),layout);cancelLoadingNotice();clearMessage();displayFrame(new ReaderSurface.Frame(data.optString("id"),data.optString("title"),index,directory.length(),layout,page),opening);busy=false;showImageNotice();startBookPages();save();prepareNeighbors();commentsChanged();showRemoteProgress();});}catch(Exception e){handler.post(()->{if(!destroyed&&rev==revision&&token==loadToken&&job==layoutJob){cancelLoadingNotice();busy=false;message("排版失败，请重试",()->reflow());}});}});}
  public Map<Integer,Long> commentCounts(String id){return comments==null?Collections.emptyMap():comments.counts(id);}
  void commentsChanged(){
-  // Keep the current chapter's geometry stable. New bubble slots are picked up
-  // on chapter entry or an explicit reflow; existing counts update with page turns.
-  if(settings!=null&&settings.einkStable)return;
+  // Even stable displays need new paragraph slots when stats arrive after
+  // pagination. Count-only changes still wait for the next page on e-ink.
   if(destroyed||busy||chapter==null||surface.frame==null||surface.animating()||surface.dragging)return;
   Set<Integer> active=new HashSet<>();if(settings.comments)for(Map.Entry<Integer,Long> e:commentCounts(chapter.optString("id")).entrySet())if(e.getValue()!=null&&e.getValue()>0)active.add(e.getKey());
   if(active.equals(surface.frame.layout.commentParagraphs))return;
