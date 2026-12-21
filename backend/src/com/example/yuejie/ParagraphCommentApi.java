@@ -1,5 +1,5 @@
 package com.example.yuejie;
-import org.json.*;import java.io.*;import java.util.*;
+import org.json.*;import java.io.*;import java.util.*;import java.util.concurrent.*;
 /** Read-only paragraph comments. Endpoints, body digest and sort=0 verified independently. */
 final class ParagraphCommentApi {
  final NovelApi api;final LocalLibrary library;final CommentStore cache;
@@ -62,7 +62,55 @@ final class ParagraphCommentApi {
   cache.put(mappingKey,fresh);
   return fresh;
  }
- JSONObject stats(String book,String chapter,String version)throws Exception{JSONObject result=request("/novel/commentapi/idea/list/"+chapter+"/v1",new JSONObject().put("chapter_id",chapter).put("item_version",version));JSONObject raw=result.getJSONObject("data"),out=new JSONObject();Iterator<String> keys=raw.keys();while(keys.hasNext()){String k=keys.next();JSONObject v=raw.optJSONObject(k);if(k.matches("[0-9]+")&&v!=null)out.put(k,Math.max(0,v.optLong("count")));}cache.put(key("stats",book,chapter,version,"",""),out);return out;}
+ static final long STATS_TTL=TimeUnit.MINUTES.toMillis(10);
+ record Stats(JSONObject counts,String status){}
+ private final ConcurrentMap<String,FutureTask<Stats>> pendingStats=new ConcurrentHashMap<>();
+
+ Stats stats(String book,String chapter,String version)throws Exception{
+  String k=key("stats",book,chapter,version,"","");
+  // Share both success and failure for overlapping requests, without locking other chapters.
+  FutureTask<Stats> work=new FutureTask<>(()->refreshStats(k,chapter,version));
+  FutureTask<Stats> active=pendingStats.putIfAbsent(k,work);
+  try{
+   if(active==null){work.run();return work.get();}
+   Stats result=active.get();
+   return new Stats(result.counts(),"SHARED");
+  }catch(ExecutionException e){
+   if(e.getCause() instanceof Exception failure)throw failure;
+   throw e;
+  }finally{
+   if(active==null)pendingStats.remove(k,work);
+  }
+ }
+ private static boolean positive(JSONObject counts){
+  for(String id:counts.keySet())if(counts.optLong(id)>0)return true;
+  return false;
+ }
+ private Stats refreshStats(String k,String chapter,String version)throws Exception{
+  CommentStore.Entry old=cache.get(k,STATS_TTL);
+  if(old!=null&&!old.stale)return new Stats(old.value,"HIT");
+  JSONObject out=new JSONObject();
+  try{
+   JSONObject result=request("/novel/commentapi/idea/list/"+chapter+"/v1",
+       new JSONObject().put("chapter_id",chapter).put("item_version",version));
+   JSONObject raw=result.getJSONObject("data");
+   for(String id:raw.keySet()){
+    if(!id.matches("[0-9]+"))continue;
+    long count=raw.getJSONObject(id).getLong("count");
+    if(count<0)throw new IOException("段评数量无效");
+    out.put(id,count);
+   }
+   if(raw.length()>0&&out.length()==0)throw new IOException("段评数量格式异常");
+   if(old!=null&&positive(old.value)&&!positive(out))return new Stats(old.value,"STALE");
+  }catch(InterruptedException e){
+   Thread.currentThread().interrupt();throw e;
+  }catch(Exception e){
+   if(old==null)throw e;
+   return new Stats(old.value,"STALE");
+  }
+  cache.put(k,out);
+  return new Stats(out,"MISS");
+ }
  static String secure(String url){return url.startsWith("http://")?"https://"+url.substring(7):url;}
  // The list summary may include paragraph terminators absent from extracted <p> text.
  // Preserve all other whitespace and characters so a different paragraph is still rejected.

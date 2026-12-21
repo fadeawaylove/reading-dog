@@ -77,7 +77,11 @@ public final class Server {
       JSONObject body=new JSONObject(new String(readLimited(x.getRequestBody(),2*1024*1024),java.nio.charset.StandardCharsets.UTF_8));
       if(path.equals("/api/v1/sync")){json(x,200,sync.exchange(body));return;}
       if(path.equals("/api/v1/comments/metadata")){json(x,200,comments.metadata(body.getString("book"),body.getString("chapter")));return;}
-      if(path.equals("/api/v1/comments/stats")){json(x,200,comments.stats(body.getString("book"),body.getString("chapter"),body.getString("version")));return;}
+      if(path.equals("/api/v1/comments/stats")){
+        var stats=comments.stats(body.getString("book"),body.getString("chapter"),body.getString("version"));
+        x.getResponseHeaders().set("X-Stats-Cache",stats.status());
+        json(x,200,stats.counts());return;
+      }
       if(path.equals("/api/v1/comments/page")){json(x,200,publicJson(comments.comments(body.getString("book"),body.getString("chapter"),body.getString("version"),body.getString("paragraph"),body.optString("cursor"),body.getString("expected"))));return;}
       if(path.matches("^/api/v1/books/[0-9]+/page-metadata$")){json(x,200,new JSONObject().put("items",novel.pageMetadata(body.getString("book"),body.getJSONArray("directory"))));return;}
       json(x,404,new JSONObject().put("error","接口不存在"));
