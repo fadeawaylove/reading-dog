@@ -22,16 +22,17 @@ v0.35 起 Android 只访问自建后端，小说内容、段评和图片由后�
 
 ```powershell
 python -m pip install paramiko
-python deploy/publish-release.py --password
+python deploy/publish-release.py --saved-connection
+python deploy/publish-release.py --saved-connection --host 107.175.183.197
 ```
 
 密码通过交互输入，不写入发布脚本。SSH 主机指纹必须事先核验并存在于本机 known_hosts；脚本不会自动接受新主机。未新增任何长期 root 发布密钥。
 
-需要在本机复用连接时，可运行 `python deploy/server_connection.py --host <服务器地址>`，通过隐藏输入保存密码。配置位于 `%LOCALAPPDATA%/CodexServerConnections/reading-dog.json`，密码使用 Windows 当前用户 DPAPI 加密；仅同一 Windows 用户可解密。不要将此本机配置提交到仓库。之后发布可使用 `python deploy/publish-release.py --saved-connection`，仍验证 known_hosts，且保存配置的主机必须与 `--host` 一致。其他本机项目可复用 `deploy/server_connection.py` 的 `load()` 接口，不需要明文配置。
+需要在本机复用连接时，可运行 `python deploy/server_connection.py --host <服务器地址>`，通过隐藏输入保存密码。新服务器 47.117.47.54 的 root 连接配置位于本项目已忽略的 `root-work/reading-dog-new.json`，旧服务配置位于 `%LOCALAPPDATA%/CodexServerConnections/reading-dog.json`，密码使用 Windows 当前用户 DPAPI 加密；仅同一 Windows 用户可解密。不要将此本机配置提交到仓库。之后发布可使用 `python deploy/publish-release.py --saved-connection`，仍验证 known_hosts，且保存配置的主机必须与 `--host` 一致。其他本机项目可复用 `deploy/server_connection.py` 的 `load(host)` 接口，不需要明文配置。
 
 若已有获授权的 SSH 发布身份，也可使用 `--key <已有密钥>`；该身份应强制运行 `/usr/bin/python3 /opt/reading-dog-backend/receive-release.py`。此项目不会自动配置 SSH 授权。
 
-发布脚本校验包名、版本、原签名指纹和 SHA-256，再上传版本包；接收器校验大小、元数据、校验文件和 ZIP 完整性。每个版本不可替换成不同 APK，禁止回退最新 versionCode；版本目录先完整落盘，再原子更新 latest.json。上传后脚本通过 HTTPS 下载实际 APK 再次核对。发布脚本本身不执行 Git commit 或 Git push；执行发布任务时需另行提交本次版本对应的源码、版本号、发布说明、测试及文档，并推送到 GitHub 目标分支，核对远端提交后才算发布完成。
+发布脚本校验包名、版本、原签名指纹和 SHA-256，再上传版本包；接收器校验大小、元数据、校验文件和 ZIP 完整性。每个版本不可替换成不同 APK，禁止回退最新 versionCode；版本目录先完整落盘，再原子更新 latest.json。上传后脚本按各自服务地址下载实际 APK 及 SHA256SUMS.txt 再次核对。发布脚本本身不执行 Git commit 或 Git push；执行发布任务时需另行提交本次版本对应的源码、版本号、发布说明、测试及文档，并推送到 GitHub 目标分支，核对远端提交后才算发布完成。
 
 仅生成本地发布包：`python deploy/publish-release.py --prepare-only`。
 

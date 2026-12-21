@@ -21,16 +21,16 @@ final class ReaderImages implements AutoCloseable {
   State(Bitmap bitmap,String label){this.bitmap=bitmap;this.label=label;}
  }
  interface Transfer{void download(Context context,String url,File target)throws Exception;}
- final Context context;final Transfer transfer;final Set<String> pending=new HashSet<>();final LinkedHashMap<String,String> failures=new LinkedHashMap<>();Runnable changed;boolean closed;
+ final String offlineBook;final Context context;final Transfer transfer;final Set<String> pending=new HashSet<>();final LinkedHashMap<String,String> failures=new LinkedHashMap<>();Runnable changed;boolean closed;
  ReaderImages(Context context,Runnable changed){this(context,changed,ReaderImages::download);}
- ReaderImages(Context context,Runnable changed,Transfer transfer){this.context=context.getApplicationContext();this.changed=changed;this.transfer=transfer;}
+ ReaderImages(Context context,Runnable changed,Transfer transfer){offlineBook=context instanceof ReaderActivity?((ReaderActivity)context).bookId:null;this.context=context.getApplicationContext();this.changed=changed;this.transfer=transfer;}
  State state(String url){Bitmap b=MEMORY.get(url);return new State(b,b!=null?"":failures.containsKey(url)?failures.get(url):url.startsWith(BackendClient.ORIGIN+"/api/v1/media")?"加载图片…":"图片地址不可用");}
  State snapshot(String url,RectF rect){State state=state(url);if(state.bitmap==null)return state;Bitmap b=state.bitmap;float scale=Math.min(1,Math.min(rect.width()/b.getWidth(),rect.height()/b.getHeight()));if(scale<1)return new State(Bitmap.createScaledBitmap(b,Math.max(1,Math.round(b.getWidth()*scale)),Math.max(1,Math.round(b.getHeight()*scale)),true),"");return state;}
  void request(String url,boolean retry){
   if(closed||!url.startsWith(BackendClient.ORIGIN+"/api/v1/media")||pending.contains(url))return;if(retry)failures.remove(url);else if(failures.containsKey(url))return;
   if(MEMORY.get(url)!=null){NovelApi.MAIN.post(()->{if(!closed&&changed!=null)changed.run();});return;}pending.add(url);
   final FutureTask<Bitmap> task;boolean submit=false;
-  synchronized(REQUESTS){FutureTask<Bitmap> existing=REQUESTS.get(url);if(existing==null){existing=new FutureTask<>(()->{Bitmap b=load(context,url,transfer);MEMORY.put(url,b);return b;});REQUESTS.put(url,existing);submit=true;}task=existing;}
+  synchronized(REQUESTS){FutureTask<Bitmap> existing=REQUESTS.get(url);if(existing==null){existing=new FutureTask<>(()->{File saved=offlineBook==null?null:OfflineStore.image(context,offlineBook,url);Bitmap b=saved!=null&&saved.isFile()?decode(saved):load(context,url,transfer);MEMORY.put(url,b);return b;});REQUESTS.put(url,existing);submit=true;}task=existing;}
   // One worker downloads; every observer is notified on the main thread by a short poll.
   if(submit)try{IO.execute(()->{try{task.run();}finally{synchronized(REQUESTS){if(REQUESTS.get(url)==task)REQUESTS.remove(url);}}});}catch(RejectedExecutionException e){synchronized(REQUESTS){REQUESTS.remove(url);}task.cancel(false);}
   observe(url,task);

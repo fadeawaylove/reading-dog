@@ -46,7 +46,11 @@ final class NovelApi {
  synchronized JSONObject chapter(String book,String chapter)throws Exception{return chapter(book,chapter,false);}
  synchronized JSONObject chapter(String book,String chapter,boolean force)throws Exception{
    id(book);id(chapter);JSONObject cached=store.chapter(book,chapter);if(!force&&cached!=null&&!BodyImages.needsUpgrade(cached))return cached;
-   JSONObject result=chapterFetcher==null?BackendClient.get(context,"/api/v1/books/"+book+"/chapters/"+chapter):chapterFetcher.fetch(book,chapter);store.chapter(book,chapter,result);return result;
+   JSONObject result=fetchChapter(book,chapter);store.chapter(book,chapter,result);return result;
+ }
+ JSONObject fetchChapter(String book,String chapter)throws Exception{
+   id(book);id(chapter);
+   return chapterFetcher==null?BackendClient.get(context,"/api/v1/books/"+book+"/chapters/"+chapter):chapterFetcher.fetch(book,chapter);
  }
  // No direct upstream request remains. These methods exist only to make old test fixtures fail loudly if reused.
  JSONObject profile(String kind)throws Exception{throw new IOException("上游身份只允许在后端使用");}

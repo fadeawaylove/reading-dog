@@ -33,12 +33,14 @@ def protect(data: bytes, decrypt=False) -> bytes:
         kernel.LocalFree(outgoing.data)
 
 
-def profile_path():
+def profile_path(host=None):
+    if host == '47.117.47.54':
+        return Path(__file__).resolve().parents[1] / 'root-work' / 'reading-dog-new.json'
     return Path(os.environ['LOCALAPPDATA']) / 'CodexServerConnections' / 'reading-dog.json'
 
 
-def load():
-    value = json.loads(profile_path().read_text(encoding='utf-8'))
+def load(host=None):
+    value = json.loads(profile_path(host).read_text(encoding='utf-8'))
     value['password'] = protect(base64.b64decode(value.pop('password_dpapi')), decrypt=True).decode('utf-8')
     return value
 
@@ -46,10 +48,10 @@ def load():
 def save(host, username, password):
     value = {'host': host, 'username': username,
              'password_dpapi': base64.b64encode(protect(password.encode('utf-8'))).decode('ascii')}
-    path = profile_path()
+    path = profile_path(host)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(value, indent=2) + '\n', encoding='utf-8')
-    restored = load()
+    restored = load(host)
     if restored['password'] != password:
         raise RuntimeError('Encrypted profile verification failed')
 

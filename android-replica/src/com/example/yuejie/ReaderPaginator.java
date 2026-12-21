@@ -20,6 +20,14 @@ final class ReaderPaginator {
  }
  ReaderPaginator(String text,String title,int width,int height,float density,float scaled,ReaderSettings settings,Map<Integer,Long> counts,org.json.JSONArray imageValues){
   images=BodyImages.parse(text,imageValues);
+  // A footnote is a single inline marker, not a full-width illustration.
+  // Preserve UTF-16 offsets used by bookmarks, comments and progress sync.
+  StringBuilder annotated=null;
+  for(BodyImages.Image image:images.values())if(image.footnote()){
+   if(annotated==null)annotated=new StringBuilder(text);
+   annotated.setCharAt(image.offset,'※');
+  }
+  if(annotated!=null)text=annotated.toString();
   this.text=text;this.title=title;this.width=width;this.height=height;this.density=density;comments=settings.comments;tightSpacing=!settings.legacyLineSpacing;paint.setAntiAlias(true);titlePaint.setAntiAlias(true);
   Set<Integer> active=new HashSet<>();if(comments)for(Map.Entry<Integer,Long> e:counts.entrySet())if(e.getValue()!=null&&e.getValue()>0)active.add(e.getKey());commentParagraphs=Collections.unmodifiableSet(active);
   left=24*density;top=30*density;bottom=height-37*density;paragraphGap=tightSpacing?ReaderTextLayout.inkHeight(bodyPaint(settings,scaled))*settings.spacingPercent/200f:(20+Math.min(20,Math.max(0,ReaderSettings.normalizeSpacing(settings.lineSpacing)-220))*.3f)*density;bubbleWidth=(settings.font<=19?24:settings.font<=29?26:30)*density;

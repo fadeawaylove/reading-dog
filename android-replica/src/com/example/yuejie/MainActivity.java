@@ -107,6 +107,16 @@ public class MainActivity extends Activity {
       empty.setOnClickListener(v->{input.requestFocus();((InputMethodManager)getSystemService(INPUT_METHOD_SERVICE)).showSoftInput(input,InputMethodManager.SHOW_IMPLICIT);});list.addView(empty);
     }
     for(Book book:books)list.addView(libraryRow(book));
+    try(android.database.Cursor c=library.getReadableDatabase().rawQuery(
+        "SELECT book,name FROM offline_tasks WHERE book NOT IN (SELECT id FROM books) ORDER BY rowid DESC",null)){
+      if(c.getCount()>0){gap(list,16);list.addView(bodyLabel("本机离线 · 未加入书架",15,HOME_MUTED));}
+      while(c.moveToNext()){
+        String id=c.getString(0),name=c.getString(1);
+        TextView link=compactTitle(name);link.setGravity(Gravity.CENTER_VERTICAL);
+        link.setOnClickListener(v->startActivity(new Intent(this,ReaderActivity.class).putExtra("book_id",id).putExtra("book_name",name)));
+        list.addView(link,new LinearLayout.LayoutParams(-1,d(50)));
+      }
+    }
   }
   TextView compactTitle(String value){TextView title=bodyLabel(value,16,HOME_INK);title.setTypeface(null,Typeface.BOLD);title.setSingleLine();title.setEllipsize(TextUtils.TruncateAt.END);return title;}
   TextView compactMetadata(String value){TextView text=bodyLabel(value,12,HOME_MUTED);text.setSingleLine();text.setEllipsize(TextUtils.TruncateAt.END);return text;}

@@ -1,0 +1,9 @@
+# v0.36 离线阅读验证
+
+Android 15 隔离模拟器，使用独立包名。不要使用个人设备运行清空数据或断网操作。
+
+- `./android-replica/tests/build-offline.ps1` 生成不带联网权限的测试包。安装 `build/offline/checks.apk`，以 `com.example.dogofflinechecks/com.example.yuejie.OfflineChecks` 为入口，依次传入字符串 extra `mode`。
+- `seed` 在空白测试库检查 v4 到 v5 升级、两本书各 50 MiB 的独立淘汰、暂停时丢弃迟到响应、继续时只获取缺失章节。在阅读菜单从当前章下载 50 章，再补全剩余 36 章。
+- 强制停止后用 `restart` 清空普通正文缓存并验证 86 章，新增第 87 章后点击更新。失败后用 `retry` 核对仅缺 1 章，再点重试。用 `verify` 验证 87 章，删除离线内容后用 `deleted` 核对书签和进度未丢失。结果见 DogOffline 日志。
+- `./android-replica/tests/build-offline.ps1 -Live` 仅供本地使用，产物 `build/offline-live/checks.apk` 含私有配置，禁止上传。入口为 `com.example.doglivechecks/com.example.yuejie.LiveOfflineChecks`，禁用个人同步，用正式目录、下载服务和阅读器。空白测试库传 `--es mode download`，检查 DogLive 日志。断开模拟器网络并强制停止，再分别传 `--es mode offline --ei index 0` 和 `--es mode offline --ei index 14`。每次清空普通缓存，断言全部章节本地可读，解码所有真实插图，并检查首章翻至次章和末章打开。
+- 实测《狂人日记》15/15 章，59,997 个 UTF-16 代码单元、3 张插图。另一本 40 章的《狂人日记：鲁迅小说全集》存在后端 502（包括无正文的卷名页与不可用正文），没有验证该版本全书成功。失败内容不应标为已下载。

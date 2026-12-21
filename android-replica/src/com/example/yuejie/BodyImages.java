@@ -7,6 +7,7 @@ final class BodyImages {
  static final int VERSION=1;
  static final class Image {
   final int offset,width,height;final String url;
+  boolean footnote(){return "$bdFootnote".equals(url);}
   Image(int offset,String url,int width,int height){this.offset=offset;this.url=url;this.width=width;this.height=height;}
  }
  static Map<Integer,Image> parse(String text,JSONArray values){

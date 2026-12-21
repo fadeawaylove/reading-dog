@@ -1,0 +1,11 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.dogofflinechecks">
+ <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+ <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+ <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"/>
+ <application android:theme="@android:style/Theme.Material.Light.NoActionBar" android:debuggable="true">
+  <activity android:name="com.example.yuejie.OfflineChecks" android:exported="true"/>
+  <activity android:name="com.example.yuejie.ReaderActivity" android:exported="false"/>
+  <activity android:name="com.example.yuejie.MainActivity" android:exported="false"/>
+  <service android:name="com.example.yuejie.OfflineService" android:foregroundServiceType="dataSync" android:exported="false"/>
+ </application>
+</manifest>

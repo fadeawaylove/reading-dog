@@ -60,7 +60,11 @@ public final class ReaderActivity extends Activity implements ReaderSurface.Host
  public void onWindowFocusChanged(boolean focus){super.onWindowFocusChanged(focus);if(focus)immersive();}
  void applyBrightness(){WindowManager.LayoutParams a=getWindow().getAttributes();a.screenBrightness=settings.brightness;getWindow().setAttributes(a);}
  final Runnable tick=new Runnable(){public void run(){if(destroyed)return;android.os.BatteryManager manager=(android.os.BatteryManager)getSystemService(BATTERY_SERVICE);int value=manager.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY);if(value>=0&&value<=100)battery=value;surface.invalidate();handler.postDelayed(this,30000);}};
- public String bookProgress(ReaderSurface.Frame f){return bookPages==null?"全书页码计算中":bookPages.label(f);}
+ boolean pageMetadataUnavailable;
+ public String bookProgress(ReaderSurface.Frame f){
+  if(bookPages!=null)return bookPages.label(f);
+  return pageMetadataUnavailable?"第 "+(f.chapterIndex+1)+" / "+f.totalChapters+" 章":"全书页码计算中";
+ }
  void startBookPages(){startBookPages(false);}
  void startBookPages(boolean silent){
   if(destroyed||surface.frame==null||directory==null)return;
@@ -69,7 +73,12 @@ public final class ReaderActivity extends Activity implements ReaderSurface.Host
   if(key.equals(pageIndexKey))return;pageIndexKey=key;bookPages=null;final int token=++pageIndexToken;surface.invalidate();
   NovelApi.async(()->new BookPageIndex(this,bookId,pageDirectory,api.pageMetadata(bookId,pageDirectory),layout,getResources().getDisplayMetrics().scaledDensity,snapshot),(value,error)->{
    if(destroyed||token!=pageIndexToken)return;
-   if(error!=null){pageIndexKey="";if(!silent)message("全书进度加载失败："+error,()->startBookPages());return;}
+   if(error!=null){
+    pageMetadataUnavailable=true;surface.invalidate();surface.describeFrame();
+    // Keep page turns local while disconnected. Retry on re-entry or a new directory.
+    return;
+   }
+   pageMetadataUnavailable=false;
    bookPages=value;for(Map.Entry<Integer,ReaderPaginator> entry:layouts.entrySet()){int at=entry.getKey();if(at>=0&&at<directory.length())bookPages.record(chapterId(at),entry.getValue());}
    surface.invalidate();surface.describeFrame();
   });
@@ -82,7 +91,20 @@ public final class ReaderActivity extends Activity implements ReaderSurface.Host
  void clearMessage(){if(notice!=null)notice.setVisibility(View.GONE);retry=null;}
  String chapterId(int i){return directory.optJSONObject(i).optString("id");}
  void open(int target,int offset){open(target,offset,false);}
- void open(int target,int offset,boolean remote){if(bodyPreview!=null){bodyPreview.dismiss();bodyPreview=null;}if(directory==null||target<0||target>=directory.length())return;prefetcher.cancel();if(comments!=null){comments.stopWarm();comments.dismiss();}if(!remote)save();hideOverlays();busy=true;pendingChapter=null;int token=++loadToken;chapterLoading(token);JSONObject available=chapters.get(target);if(available!=null){finishOpen(target,offset,available,token,remote);return;}NovelApi.async(()->source.fetch(bookId,chapterId(target)),(data,error)->{if(destroyed||token!=loadToken)return;if(error!=null){cancelLoadingNotice();busy=false;message(error,()->open(target,offset,remote));return;}finishOpen(target,offset,data,token,remote);});}
+ void open(int target,int offset,boolean remote){if(bodyPreview!=null){bodyPreview.dismiss();bodyPreview=null;}if(directory==null||target<0||target>=directory.length())return;prefetcher.cancel();if(comments!=null){comments.stopWarm();comments.dismiss();}if(!remote)save();hideOverlays();busy=true;pendingChapter=null;int token=++loadToken;chapterLoading(token);JSONObject available=chapters.get(target);if(available!=null){finishOpen(target,offset,available,token,remote);return;}NovelApi.async(()->source.fetch(bookId,chapterId(target)),(data,error)->{if(destroyed||token!=loadToken)return;if(error!=null){cancelLoadingNotice();busy=false;
+ OfflineStore local=new OfflineStore(library,bookId);
+ if(!local.saved.contains(chapterId(target))&&!local.saved.isEmpty()){
+   if(chapter==null){
+    for(int i=0;i<directory.length();i++)if(local.saved.contains(chapterId(i))){
+     int first=i;
+     new AlertDialog.Builder(this).setMessage("当前章节暂不可用，打开已下载的第 "+(first+1)+" 章？")
+       .setPositiveButton("离线阅读",(d,w)->open(first,0)).setNegativeButton("重试",(d,w)->open(target,offset,remote))
+       .setOnCancelListener(d->finish()).show();return;
+    }
+   }
+   message("此章未下载，请联网后重试",()->open(target,offset,remote));return;
+ }
+ message(error,()->open(target,offset,remote));return;}finishOpen(target,offset,data,token,remote);});}
  void finishOpen(int target,int offset,JSONObject data,int token){finishOpen(target,offset,data,token,false);}
  void finishOpen(int target,int offset,JSONObject data,int token,boolean remote){if(token!=loadToken)return;pendingChapter=data;pendingIndex=target;pendingAnchor=offset;pendingRemote=remote;revision++;reflow();}
  void reflow(){final JSONObject data=pendingChapter!=null?pendingChapter:chapter;if(data==null||width<1||height<1)return;busy=true;surface.cancelAnimation();final int rev=revision,token=loadToken,job=++layoutJob,chapterIndex=pendingChapter!=null?pendingIndex:index,w=width,h=height,requested=pendingChapter!=null?pendingAnchor:anchor;final boolean opening=pendingChapter!=null,remote=pendingRemote;final ReaderSettings snapshot=new ReaderSettings(this);typesetter.execute(()->{try{final Map<Integer,Long> inlineCounts=snapshot.comments?comments.cachedCounts(data):Collections.emptyMap();ReaderPaginator layout=new ReaderPaginator(data.optString("text"),data.optString("title"),w,h,getResources().getDisplayMetrics().density,getResources().getDisplayMetrics().scaledDensity,snapshot,inlineCounts,data.optJSONArray("images"));handler.post(()->{if(destroyed||rev!=revision||token!=loadToken||job!=layoutJob)return;
@@ -119,6 +141,7 @@ public final class ReaderActivity extends Activity implements ReaderSurface.Host
  String savedChapter="";int savedOffset=-1;
  void save(){if(chapter==null||surface.frame==null||busy)return;String current=chapter.optString("id");if(current.equals(savedChapter)&&anchor==savedOffset)return;savedChapter=current;savedOffset=anchor;library.progress(bookId,chapter.optString("id"),anchor,index,directory.length(),chapter.optString("title"));}
  TextView label(String value){TextView t=text(this,value,13,muted());t.setGravity(Gravity.CENTER_VERTICAL);return t;}
+ OfflinePanel downloads;
  Book shelfBook;TextView shelfAction;boolean addingToShelf;
  Book currentShelfBook(){
   if(shelfBook!=null)return shelfBook;
@@ -156,7 +179,7 @@ public final class ReaderActivity extends Activity implements ReaderSurface.Host
   FrameLayout hit=new FrameLayout(this);hit.setPadding(d(4),d(6),d(4),d(6));
   shelfAction=text(this,"",13,accent());shelfAction.setGravity(Gravity.CENTER);shelfAction.setSingleLine();shelfAction.setEllipsize(android.text.TextUtils.TruncateAt.END);shelfAction.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
   shelfAction.setOnClickListener(v->addCurrentToShelf());hit.setOnClickListener(v->addCurrentToShelf());
-  hit.addView(shelfAction,new FrameLayout.LayoutParams(-1,-1));parent.addView(hit,new LinearLayout.LayoutParams(d(112),d(44)));updateShelfAction();
+  hit.addView(shelfAction,new FrameLayout.LayoutParams(-1,-1));parent.addView(hit,new LinearLayout.LayoutParams(d(100),d(44)));updateShelfAction();
  }
  void showMore(){
   List<String> actions=new ArrayList<>(Arrays.asList(marked()?"移除本页书签":"添加本页书签","查看书签",settings.comments?"隐藏段评":"显示段评","重试加载段评"));
@@ -170,7 +193,7 @@ public final class ReaderActivity extends Activity implements ReaderSurface.Host
   }).show();
  }
  TextView item(String label,Runnable action){TextView v=button(this,label,action);v.setTextColor(ink());v.setBackgroundColor(Color.TRANSPARENT);return v;}
- void showMenu(){surface.cancelAnimation();menuVisible=true;panelKind="";overlay.removeAllViews();overlay.setVisibility(View.VISIBLE);View dismiss=new View(this);dismiss.setOnClickListener(v->hideOverlays());overlay.addView(dismiss,new FrameLayout.LayoutParams(-1,-1));topMenu=row(this);topMenu.setPadding(d(8),d(20),d(8),d(8));topMenu.setBackgroundColor(settings.surface());topMenu.addView(icon(this,"返回",ink(),44,()->finish()));TextView title=text(this,name,15,ink());title.setSingleLine();title.setEllipsize(android.text.TextUtils.TruncateAt.END);topMenu.addView(title,new LinearLayout.LayoutParams(0,-2,1));addShelfAction(topMenu);topMenu.addView(icon(this,"更多",ink(),44,()->showMore()));overlay.addView(topMenu,new FrameLayout.LayoutParams(-1,-2,Gravity.TOP));bottomMenu=col(this);bottomMenu.setPadding(d(16),d(10),d(16),d(16));bottomMenu.setBackgroundColor(settings.paper());LinearLayout progress=row(this);progress.addView(item("上一章",()->open(index-1,0)));SeekBar seek=new SeekBar(this);seek.setMax(Math.max(1,directory==null?1:directory.length()-1));seek.setProgress(index);seek.setProgressTintList(android.content.res.ColorStateList.valueOf(accent()));seek.setThumbTintList(android.content.res.ColorStateList.valueOf(accent()));seek.setContentDescription("按章节调整阅读进度");seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){public void onProgressChanged(SeekBar s,int p,boolean user){}public void onStartTrackingTouch(SeekBar s){}public void onStopTrackingTouch(SeekBar s){open(s.getProgress(),0);}});progress.addView(seek,new LinearLayout.LayoutParams(0,d(48),1));progress.addView(item("下一章",()->open(index+1,0)));bottomMenu.addView(progress);bottomMenu.addView(readerTools(false));overlay.addView(bottomMenu,new FrameLayout.LayoutParams(-1,-2,Gravity.BOTTOM));overlay.bringToFront();}
+ void showMenu(){surface.cancelAnimation();menuVisible=true;panelKind="";overlay.removeAllViews();overlay.setVisibility(View.VISIBLE);View dismiss=new View(this);dismiss.setOnClickListener(v->hideOverlays());overlay.addView(dismiss,new FrameLayout.LayoutParams(-1,-1));topMenu=row(this);topMenu.setPadding(d(8),d(20),d(8),d(8));topMenu.setBackgroundColor(settings.surface());topMenu.addView(icon(this,"返回",ink(),44,()->finish()));TextView title=text(this,name,15,ink());title.setSingleLine();title.setEllipsize(android.text.TextUtils.TruncateAt.END);topMenu.addView(title,new LinearLayout.LayoutParams(0,-2,1));addShelfAction(topMenu);downloads=new OfflinePanel(this);topMenu.addView(icon(this,"更多",ink(),44,()->showMore()));overlay.addView(topMenu,new FrameLayout.LayoutParams(-1,-2,Gravity.TOP));bottomMenu=col(this);bottomMenu.setPadding(d(16),d(10),d(16),d(16));bottomMenu.setBackgroundColor(settings.paper());LinearLayout progress=row(this);progress.addView(item("上一章",()->open(index-1,0)));SeekBar seek=new SeekBar(this);seek.setMax(Math.max(1,directory==null?1:directory.length()-1));seek.setProgress(index);seek.setProgressTintList(android.content.res.ColorStateList.valueOf(accent()));seek.setThumbTintList(android.content.res.ColorStateList.valueOf(accent()));seek.setContentDescription("按章节调整阅读进度");seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){public void onProgressChanged(SeekBar s,int p,boolean user){}public void onStartTrackingTouch(SeekBar s){}public void onStopTrackingTouch(SeekBar s){open(s.getProgress(),0);}});progress.addView(seek,new LinearLayout.LayoutParams(0,d(48),1));progress.addView(item("下一章",()->open(index+1,0)));bottomMenu.addView(progress);bottomMenu.addView(readerTools(false));overlay.addView(bottomMenu,new FrameLayout.LayoutParams(-1,-2,Gravity.BOTTOM));overlay.bringToFront();}
  void hideOverlays(){menuVisible=false;panelKind="";overlay.removeAllViews();overlay.setVisibility(View.GONE);immersive();idle();}
  void closePanel(){panelKind="";showMenu();}
  boolean marked(){return chapter!=null&&library.bookmark(bookId,chapter.optString("id"),anchor);}

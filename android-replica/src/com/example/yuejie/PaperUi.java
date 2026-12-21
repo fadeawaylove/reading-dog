@@ -18,6 +18,7 @@ final class PaperUi {
  final String name;final Paint p=new Paint(3);LineIcon(String n,int color){name=n;p.setColor(color);p.setStrokeWidth(1.5f);p.setStyle(Paint.Style.STROKE);p.setStrokeCap(Paint.Cap.ROUND);p.setStrokeJoin(Paint.Join.ROUND);}
  void line(Canvas c,float... pts){Path x=new Path();x.moveTo(pts[0],pts[1]);for(int i=2;i<pts.length;i+=2)x.lineTo(pts[i],pts[i+1]);c.drawPath(x,p);}
  public void draw(Canvas c){c.save();c.translate(getBounds().left,getBounds().top);c.scale(getBounds().width()/24f,getBounds().height()/24f);switch(name){
+ case "离线下载":line(c,12,3,12,15);line(c,7,10,12,15,17,10);line(c,4,15,4,20,20,20,20,15);break;
  case "更多":c.drawCircle(5,12,.8f,p);c.drawCircle(12,12,.8f,p);c.drawCircle(19,12,.8f,p);break;
  case "搜索":c.drawCircle(10,10,6,p);line(c,15,15,21,21);break;case "返回":line(c,14,5,7,12,14,19);break;case "下一页":line(c,9,5,16,12,9,19);break;
  case "发现":c.drawCircle(12,12,9,p);line(c,15,8,13,14,8,16,10,10,15,8);break;case "书架":line(c,4,4,4,21,21,21);line(c,8,5,8,17);line(c,12,3,12,17);line(c,17,5,20,17);break;
