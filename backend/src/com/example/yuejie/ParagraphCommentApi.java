@@ -94,30 +94,92 @@ final class ParagraphCommentApi {
   for(String id:counts.keySet())if(counts.optLong(id)>0)return true;
   return false;
  }
+ private static final ThreadPoolExecutor confirmations=new ThreadPoolExecutor(1,1,0,TimeUnit.SECONDS,
+     new ArrayBlockingQueue<>(16),task->{
+      Thread t=new Thread(task,"paragraph-confirmation");t.setDaemon(true);return t;
+     });
+ private final ConcurrentMap<String,Stats> verifying=new ConcurrentHashMap<>();
+
+ private JSONObject fetchStats(String chapter,String version)throws Exception{
+  JSONObject out=new JSONObject();
+  JSONObject result=request("/novel/commentapi/idea/list/"+chapter+"/v1",
+      new JSONObject().put("chapter_id",chapter).put("item_version",version));
+  JSONObject raw=result.getJSONObject("data");
+  for(String id:raw.keySet()){
+   if(!id.matches("[0-9]+"))continue;
+   long count=raw.getJSONObject(id).getLong("count");
+   if(count<0)throw new IOException("段评数量无效");
+   out.put(id,count);
+  }
+  if(raw.length()>0&&out.length()==0)throw new IOException("段评数量格式异常");
+  return out;
+ }
+ private static void anomaly(String key,String event){
+  // Never log credentials, URLs, upstream messages, content or raw book/chapter identifiers.
+  System.err.println("paragraph_stats key="+Integer.toHexString(key.hashCode())+" "+event);
+ }
  private Stats refreshStats(String k,String chapter,String version)throws Exception{
+  Stats interim=verifying.get(k);
+  if(interim!=null)return interim;
   CommentStore.Entry old=cache.get(k,STATS_TTL);
   if(old!=null&&!old.stale)return new Stats(old.value,"HIT");
-  JSONObject out=new JSONObject();
+  JSONObject out;
   try{
-   JSONObject result=request("/novel/commentapi/idea/list/"+chapter+"/v1",
-       new JSONObject().put("chapter_id",chapter).put("item_version",version));
-   JSONObject raw=result.getJSONObject("data");
-   for(String id:raw.keySet()){
-    if(!id.matches("[0-9]+"))continue;
-    long count=raw.getJSONObject(id).getLong("count");
-    if(count<0)throw new IOException("段评数量无效");
-    out.put(id,count);
+   out=fetchStats(chapter,version);
+   if(old!=null&&positive(old.value)&&!positive(out)){
+    anomaly(k,"event=whole_empty action=keep");
+    return new Stats(old.value,"STALE");
    }
-   if(raw.length()>0&&out.length()==0)throw new IOException("段评数量格式异常");
-   if(old!=null&&positive(old.value)&&!positive(out))return new Stats(old.value,"STALE");
   }catch(InterruptedException e){
    Thread.currentThread().interrupt();throw e;
   }catch(Exception e){
+   anomaly(k,"event=fetch_failed reason="+e.getClass().getSimpleName()+" cached="+(old!=null));
    if(old==null)throw e;
    return new Stats(old.value,"STALE");
   }
-  cache.put(k,out);
-  return new Stats(out,"MISS");
+  Set<String> suspect=new TreeSet<>();
+  int zeros=0;
+  if(old!=null)for(String id:old.value.keySet()){
+   if(old.value.optLong(id)<=0||out.optLong(id)>0)continue;
+   if(out.has(id))zeros++;
+   suspect.add(id);
+   out.put(id,old.value.getLong(id));
+  }
+  if(suspect.isEmpty()){
+   cache.put(k,out);
+   return new Stats(out,"MISS");
+  }
+  anomaly(k,"event=partial missing="+(suspect.size()-zeros)+" zero="+zeros+" paragraphs="+suspect.stream().limit(16).toList());
+  Stats guarded=new Stats(out,"VERIFYING");
+  verifying.put(k,guarded);
+  try{
+   confirmations.execute(()->confirmStats(k,chapter,version,suspect,guarded));
+  }catch(RejectedExecutionException busy){
+   deferConfirmation(k,guarded,"queue_full");
+   verifying.remove(k);
+  }
+  return guarded;
+ }
+ private void deferConfirmation(String k,Stats guarded,String reason){
+  anomaly(k,"event=confirmation_failed action=keep reason="+reason);
+  cache.put(k,guarded.counts(),STATS_TTL-TimeUnit.SECONDS.toMillis(30));
+ }
+ private void confirmStats(String k,String chapter,String version,Set<String> suspect,Stats guarded){
+  try{
+   Thread.sleep(750);
+   JSONObject next=fetchStats(chapter,version);
+   if(!positive(next)){deferConfirmation(k,guarded,"whole_empty");return;}
+   // Only two consecutive losses may remove a bubble. Do not mutate an in-flight HTTP response.
+   JSONObject merged=new JSONObject(guarded.counts().toString());
+   for(String id:next.keySet())if(next.getLong(id)>0)merged.put(id,next.getLong(id));
+   List<String> removed=new ArrayList<>();
+   for(String id:suspect)if(next.optLong(id)==0){merged.remove(id);removed.add(id);}
+   cache.put(k,merged);
+   anomaly(k,"event=confirmed restored="+(suspect.size()-removed.size())+" removed="+removed.size()+" removed_ids="+removed.stream().limit(16).toList());
+  }catch(Exception e){
+   if(e instanceof InterruptedException)Thread.currentThread().interrupt();
+   deferConfirmation(k,guarded,e.getClass().getSimpleName());
+  }finally{verifying.remove(k);}
  }
  static String secure(String url){return url.startsWith("http://")?"https://"+url.substring(7):url;}
  // The list summary may include paragraph terminators absent from extracted <p> text.

@@ -5,7 +5,7 @@ public final class BackendRecoveryChecks {
  int checks;
  void ok(boolean yes,String label){if(!yes)throw new AssertionError(label);checks++;}
  void record(String label,Object value){}
- public static void main(String[] args)throws Exception{BackendRecoveryChecks c=new BackendRecoveryChecks();c.contentRecovery();c.statsCache();System.out.println("PASS "+c.checks+" backend upstream recovery checks");}
+ public static void main(String[] args)throws Exception{BackendRecoveryChecks c=new BackendRecoveryChecks();c.contentRecovery();c.statsCache();c.partialStats();System.out.println("PASS "+c.checks+" backend upstream recovery checks");}
  JSONObject fakeProfile(NovelApi client,String iid)throws Exception{JSONObject p=client.asset("content-defaults.json");JSONArray a=new JSONArray().put(new JSONArray().put("iid").put(iid)).put(new JSONArray().put("device_id").put("987654321001"));JSONArray original=p.getJSONArray("query_defaults");for(int i=0;i<original.length();i++)a.put(original.get(i));p.put("query_defaults",a);return p;}
  void statsCache()throws Exception{
   BackendContext ctx=new BackendContext(Files.createTempDirectory("reading-dog-stats-"),Path.of("backend/assets"));
@@ -62,6 +62,55 @@ public final class BackendRecoveryChecks {
    for(var read:reads)ok(read.get(5,TimeUnit.SECONDS).counts().getLong("1")==17,"concurrent result");
    ok(calls.get()==before+1,"concurrent devices share one fetch");
   }finally{release.countDown();pool.shutdownNow();}
+ }
+ void partialStats()throws Exception{
+  BackendContext ctx=new BackendContext(Files.createTempDirectory("reading-dog-partial-"),Path.of("backend/assets"));
+  LocalLibrary db=new LocalLibrary();
+  ctx.getBackendPrefs("api_profiles",0).edit().putString("content",fakeProfile(new NovelApi(ctx,db),"1111").toString()).commit();
+  String key=ParagraphCommentApi.key("stats","123","777","v1","","");
+  for(String mode:List.of("confirm","failure","empty")){
+   AtomicInteger calls=new AtomicInteger();
+   CountDownLatch started=new CountDownLatch(1),release=new CountDownLatch(1);
+   ParagraphCommentApi api=new ParagraphCommentApi(ctx,db,(url,headers,body)->{
+    int n=calls.incrementAndGet();
+    JSONObject data=new JSONObject();
+    if(n==1){
+     data.put("1",new JSONObject().put("count",4)).put("2",new JSONObject().put("count",0))
+         .put("4",new JSONObject().put("count",9));
+    }else{
+     started.countDown();
+     if(!release.await(5,TimeUnit.SECONDS))throw new AssertionError("blocked foreground response");
+     if(mode.equals("failure"))throw new java.io.IOException("private upstream detail");
+     if(mode.equals("confirm"))data.put("1",new JSONObject().put("count",5)).put("3",new JSONObject().put("count",8));
+    }
+    return new JSONObject().put("code",0).put("data",new JSONObject().put("data",data)).toString();
+   });
+   api.cache.put(key,new JSONObject().put("1",6).put("2",2).put("3",3));
+   api.cache.times.put(key,System.currentTimeMillis()-600001);
+   try{
+    var first=api.stats("123","777","v1");
+    JSONObject out=first.counts();
+    ok(first.status().equals("VERIFYING"),"provisional response marked");
+    ok(out.optInt("2")==2&&out.optInt("3")==3,"protect both zero and omitted counts");
+    ok(out.optInt("1")==4&&out.optInt("4")==9,"decreases and additions visible immediately");
+    ok(started.await(4,TimeUnit.SECONDS),"confirmation runs in background");
+    for(int n=0;n<10;n++)ok(api.stats("123","777","v1").counts().similar(out),"consistent provisional stats");
+    ok(calls.get()==2,"one confirmation for every suspect in the chapter");
+   }finally{release.countDown();}
+   long limit=System.nanoTime()+TimeUnit.SECONDS.toNanos(4);
+   while(api.stats("123","777","v1").status().equals("VERIFYING")&&System.nanoTime()<limit)Thread.sleep(10);
+   var result=api.stats("123","777","v1");
+   ok(result.status().equals("HIT")&&calls.get()==2,"confirmation finished without another fetch");
+   JSONObject current=result.counts();
+   if(mode.equals("confirm")){
+    ok(current.optInt("2")==0&&current.optInt("3")==8,"confirmed loss removed and temporary omission restored");
+    ok(current.optInt("1")==5&&current.optInt("4")==9,"second response cannot erase newly missing paragraphs");
+   }else{
+    ok(current.optInt("2")==2&&current.optInt("3")==3&&current.optInt("4")==9,"failed or empty check preserves counts");
+    api.cache.times.put(key,api.cache.times.get(key)-31000);
+    ok(api.cache.get(key,ParagraphCommentApi.STATS_TTL).stale,"failed verification eligible for retry after 30 seconds");
+   }
+  }
  }
  void contentRecovery()throws Exception{
  BackendContext ctx=new BackendContext(Files.createTempDirectory("reading-dog-recovery-"),Path.of("backend/assets"));BackendPrefs profiles=ctx.getBackendPrefs("api_profiles",0);LocalLibrary db=new LocalLibrary();NovelApi helper=new NovelApi(ctx,db);JSONObject original=fakeProfile(helper,"1111");String savedSearch="search-kept";profiles.edit().putString("content",original.toString()).putString("search",savedSearch).commit();
