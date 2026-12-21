@@ -8,6 +8,7 @@ import java.security.*;
 import java.time.*;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.regex.*;
 import org.json.*;
 
 public final class Server {
@@ -15,11 +16,19 @@ public final class Server {
   final Path data;
   final String origin;
   final SyncStore sync;
+  final BackendContext upstreamContext;
+  final LocalLibrary upstreamLibrary;
+  final NovelApi novel;
+  final ParagraphCommentApi comments;
   Server()throws Exception{
     String secret=System.getenv("ACCESS_TOKEN");if(secret==null||secret.length()<32)throw new IllegalStateException("ACCESS_TOKEN required");token=secret.getBytes(java.nio.charset.StandardCharsets.UTF_8);
     origin=System.getenv().getOrDefault("PUBLIC_ORIGIN","https://reader.fadeaway.ltd");
     data=Paths.get(System.getenv().getOrDefault("DATA_DIR","data"));Files.createDirectories(data);
     sync=new SyncStore(data.resolve("library.db"));
+    upstreamContext=new BackendContext(data,Paths.get(System.getenv().getOrDefault("ASSETS_DIR","assets")));
+    upstreamLibrary=new LocalLibrary();
+    novel=new NovelApi(upstreamContext,upstreamLibrary);
+    comments=new ParagraphCommentApi(upstreamContext,upstreamLibrary);
   }
   public static void main(String[] args)throws Exception{
     Server server=new Server();HttpServer http=HttpServer.create(new InetSocketAddress("0.0.0.0",Integer.parseInt(System.getenv().getOrDefault("PORT","3000"))),32);
@@ -54,6 +63,11 @@ public final class Server {
       String auth=x.getRequestHeaders().getFirst("Authorization");byte[] supplied=(auth!=null&&auth.startsWith("Bearer ")?auth.substring(7):"").getBytes(java.nio.charset.StandardCharsets.UTF_8);
       if(!MessageDigest.isEqual(token,supplied)){json(x,401,new JSONObject().put("error","需要有效的应用凭据"));return;}
       if(x.getRequestMethod().equals("GET")){
+        if(path.equals("/api/v1/search")){Map<String,String> q=query(x.getRequestURI().getRawQuery());String keyword=q.getOrDefault("keyword","").trim();int offset=Integer.parseInt(q.getOrDefault("offset","0"));NovelApi.SearchPage page=novel.search(keyword,offset,q.getOrDefault("search_id",""),q.getOrDefault("passback","0"));JSONArray books=new JSONArray();for(Book b:page.books)books.put(publicJson(b.raw));json(x,200,new JSONObject().put("books",books).put("more",page.more).put("next",page.next).put("search_id",page.searchId).put("passback",page.passback));return;}
+        Matcher detail=Pattern.compile("^/api/v1/books/([0-9]+)$").matcher(path);if(detail.matches()){json(x,200,publicJson(novel.detail(detail.group(1)).raw));return;}
+        Matcher directory=Pattern.compile("^/api/v1/books/([0-9]+)/directory$").matcher(path);if(directory.matches()){Map<String,String> q=query(x.getRequestURI().getRawQuery());json(x,200,new JSONObject().put("items",novel.directory(directory.group(1),"true".equals(q.get("force")))));return;}
+        Matcher chapter=Pattern.compile("^/api/v1/books/([0-9]+)/chapters/([0-9]+)$").matcher(path);if(chapter.matches()){json(x,200,publicJson(novel.chapter(chapter.group(1),chapter.group(2))));return;}
+        if(path.equals("/api/v1/media")){Map<String,String> q=query(x.getRequestURI().getRawQuery());sendMedia(x,q.get("url"));return;}
         if(path.equals("/api/v1/time")){json(x,200,new JSONObject().put("server_time",System.currentTimeMillis()));return;}
         if(path.equals("/api/v1/updates/latest")){Path latest=data.resolve("releases/latest.json");if(!Files.isRegularFile(latest)){json(x,404,new JSONObject().put("error","暂未发布安装包"));return;}json(x,200,new JSONObject(Files.readString(latest)));return;}
         if(path.startsWith("/releases/")){if(!path.matches("/releases/[0-9]+(?:\\.[0-9]+){0,3}/(?:reading-dog-[0-9]+(?:\\.[0-9]+){0,3}\\.apk|SHA256SUMS\\.txt)"))throw new IllegalArgumentException("下载地址无效");Path f=data.resolve(path.substring(1));if(!Files.isRegularFile(f)){json(x,404,new JSONObject().put("error","文件不存在"));return;}x.getResponseHeaders().set("Content-Type",path.endsWith(".apk")?"application/vnd.android.package-archive":"text/plain; charset=utf-8");x.getResponseHeaders().set("Cache-Control","private, max-age=31536000, immutable");x.sendResponseHeaders(200,Files.size(f));try(OutputStream out=x.getResponseBody()){Files.copy(f,out);}return;}
@@ -62,12 +76,20 @@ public final class Server {
       if(!x.getRequestMethod().equals("POST")){json(x,405,new JSONObject().put("error","请求方法无效"));return;}
       JSONObject body=new JSONObject(new String(readLimited(x.getRequestBody(),2*1024*1024),java.nio.charset.StandardCharsets.UTF_8));
       if(path.equals("/api/v1/sync")){json(x,200,sync.exchange(body));return;}
+      if(path.equals("/api/v1/comments/metadata")){json(x,200,comments.metadata(body.getString("book"),body.getString("chapter")));return;}
+      if(path.equals("/api/v1/comments/stats")){json(x,200,comments.stats(body.getString("book"),body.getString("chapter"),body.getString("version")));return;}
+      if(path.equals("/api/v1/comments/page")){json(x,200,publicJson(comments.comments(body.getString("book"),body.getString("chapter"),body.getString("version"),body.getString("paragraph"),body.optString("cursor"),body.getString("expected"))));return;}
+      if(path.matches("^/api/v1/books/[0-9]+/page-metadata$")){json(x,200,new JSONObject().put("items",novel.pageMetadata(body.getString("book"),body.getJSONArray("directory"))));return;}
       json(x,404,new JSONObject().put("error","接口不存在"));
     }catch(IllegalArgumentException|JSONException e){json(x,400,new JSONObject().put("error","请求参数无效"));}
     catch(Exception e){System.err.println("request failed "+(path.startsWith("/install/")?"/install/[redacted]":path)+" "+e.getClass().getSimpleName());json(x,502,new JSONObject().put("error",e instanceof IOException&&e.getMessage()!=null&&!e.getMessage().contains("http")?e.getMessage():"服务暂不可用，请稍后重试"));}
     finally{x.close();}
   }
   static Map<String,String> query(String raw){Map<String,String> out=new HashMap<>();if(raw!=null)for(String part:raw.split("&")){String[] p=part.split("=",2);out.put(URLDecoder.decode(p[0],java.nio.charset.StandardCharsets.UTF_8),p.length>1?URLDecoder.decode(p[1],java.nio.charset.StandardCharsets.UTF_8):"");}return out;}
+  JSONObject publicJson(JSONObject value)throws Exception{return rewriteMedia(new JSONObject(value.toString()));}
+  JSONObject rewriteMedia(JSONObject value)throws Exception{for(String key:new ArrayList<>(value.keySet())){Object v=value.get(key);if(v instanceof JSONObject)rewriteMedia((JSONObject)v);else if(v instanceof JSONArray){JSONArray a=(JSONArray)v;for(int i=0;i<a.length();i++)if(a.get(i) instanceof JSONObject)rewriteMedia(a.getJSONObject(i));}else if(v instanceof String&&(key.equals("url")||key.equals("thumb_url")||key.equals("cover_url")||key.equals("avatar"))){String s=(String)v;if(s.startsWith("http://")||s.startsWith("https://"))value.put(key,mediaUrl(s));}}return value;}
+  String mediaUrl(String upstream)throws Exception{return origin+"/api/v1/media?url="+URLEncoder.encode(upstream,java.nio.charset.StandardCharsets.UTF_8);}
+  void sendMedia(HttpExchange x,String address)throws Exception{if(address==null||address.isEmpty())throw new IllegalArgumentException("图片地址无效");byte[] bytes=UpstreamImages.read(address);x.getResponseHeaders().set("Content-Type","application/octet-stream");x.getResponseHeaders().set("Cache-Control","private, max-age=86400");x.getResponseHeaders().set("X-Content-Type-Options","nosniff");x.sendResponseHeaders(200,bytes.length);try(OutputStream out=x.getResponseBody()){out.write(bytes);}}
   static byte[] readLimited(InputStream in,int max)throws IOException{ByteArrayOutputStream out=new ByteArrayOutputStream();byte[] b=new byte[8192];int n;while((n=in.read(b))!=-1){if(out.size()+n>max)throw new IOException("响应数据过大");out.write(b,0,n);}return out.toByteArray();}
   void json(HttpExchange x,int status,JSONObject value)throws IOException{byte[] b=value.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);x.getResponseHeaders().set("Content-Type","application/json; charset=utf-8");x.getResponseHeaders().set("Cache-Control","no-store");x.getResponseHeaders().set("X-Content-Type-Options","nosniff");x.sendResponseHeaders(status,b.length);try(OutputStream out=x.getResponseBody()){out.write(b);}}
   static boolean mediaHost(String h){return h!=null&&(h.endsWith(".byteimg.com")||h.endsWith(".pstatp.com")||h.endsWith(".toutiaoimg.com")||h.endsWith(".snssdk.com")||h.endsWith(".fqnovelpic.com")||h.endsWith(".fqnovel.com")||h.endsWith(".douyinpic.com")||h.endsWith(".ibytedtos.com"));}

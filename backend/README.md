@@ -17,6 +17,10 @@ Java 17 HTTP 服务，提供单人多设备同步、自有更新及字体下载�
 2026-11-10 已停用 search、detail、directory、chapter、page-metadata、comments/* 和 media 路由（返回 404）。手机直接请求番茄及其图片 CDN；旧版 v0.24–v0.29 的代理客户端需要升级至 v0.30。线上正式 APK 已更新至 v0.30。
 
 - `GET /api/v1/time`：服务器时间。
+- `GET /api/v1/search`、`GET /api/v1/books/<book>`、`GET /api/v1/books/<book>/directory`、`GET /api/v1/books/<book>/chapters/<chapter>`：由后端访问番茄并返回规范化的搜索、详情、目录和正文。
+- `POST /api/v1/books/<book>/page-metadata`：由后端获取章节字数元数据。
+- `POST /api/v1/comments/metadata`、`/stats`、`/page`：由后端访问段评上游并返回自建格式，图片地址统一改写为 `/api/v1/media`。
+- `GET /api/v1/media?url=<upstream-url>`：后端校验允许的第三方媒体域名后代理图片，Android 不直接访问 CDN。
 - `POST /api/v1/sync`：cursor 与 operations；返回 ack、changes、cursor、more、server_time。同步和时间返回自己的对象；错误为 `{error: …}` 并带相应非 200 状态。
 - `GET /api/v1/updates/latest`：私有版本元数据。`GET /releases/<version>/<file>`：不可变 APK / SHA256SUMS.txt。
 - `GET/HEAD /install/<随机凭据>/reading-dog-<version>.apk`：手机浏览器首次安装入口，只能下载授权版本，不能访问同步或其他 API。凭据仅以 SHA-256 哈希保存于 data/install-links.json；移除对应条目即可撤销链接。

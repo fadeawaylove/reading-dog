@@ -24,4 +24,5 @@ final class BackendClient {
       JSONObject result=new JSONObject(new String(bytes,"UTF-8"));if(status!=200)throw new IOException(result.optString("error","服务暂不可用，请重试"));return result;
     }finally{con.disconnect();}
   }
+  static JSONObject get(Context c,String path)throws Exception{return request(c,path,null);}
 }
