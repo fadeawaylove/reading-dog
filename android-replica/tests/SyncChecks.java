@@ -34,7 +34,7 @@ public final class SyncChecks extends Instrumentation {
   JSONObject raw=new JSONObject().put("book_id","123").put("book_name","Fixture").put("author","Test");old.execSQL("INSERT INTO books VALUES(?,?,?,?)",new Object[]{"123",raw.toString(),100,200});old.execSQL("INSERT INTO progress VALUES('123','456',42,1,10,'chapter',200)");old.setVersion(2);old.close();
   ca.getSharedPreferences("reading_dog",0).edit().putBoolean("sqlite_migrated",true).commit();
   LocalLibrary a=new LocalLibrary(ca),b=new LocalLibrary(cb);SQLiteDatabase da=a.getWritableDatabase(),db=b.getWritableDatabase();
-  ok(da.getVersion()==5&&a.contains("123")&&a.progress("123").getInt("offset")==42,"v2 upgrade preserves shelf and character offset");
+  ok(da.getVersion()==6&&a.contains("123")&&a.progress("123").getInt("offset")==42,"v2 upgrade preserves shelf and character offset");
   LibrarySync.seed(ca,da,0);JSONArray pending=LibrarySync.pending(da);ok(pending.length()==2,"existing data becomes durable initial outbox");LibrarySync.seed(ca,da,0);ok(LibrarySync.pending(da).length()==2,"initial migration is idempotent");
   a.close();a=new LocalLibrary(ca);da=a.getWritableDatabase();ok(LibrarySync.pending(da).length()==2,"offline queue survives helper/process database reopen");
   JSONObject shelf=pending.getJSONObject(0).getString("kind").equals("shelf")?pending.getJSONObject(0):pending.getJSONObject(1);JSONObject position=pending.getJSONObject(0).getString("kind").equals("progress")?pending.getJSONObject(0):pending.getJSONObject(1);

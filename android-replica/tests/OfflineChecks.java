@@ -17,6 +17,20 @@ public final class OfflineChecks extends Activity {
   super.onCreate(state);
   new Thread(()->{
    try{
+    if("upgrade".equals(getIntent().getStringExtra("mode"))){
+     try(LocalLibrary old=new LocalLibrary(this)){
+      SQLiteDatabase db=old.getWritableDatabase();
+      db.execSQL("DROP TABLE offline_tasks");
+      db.execSQL("CREATE TABLE offline_tasks(book TEXT PRIMARY KEY,name TEXT NOT NULL,plan TEXT,whole INTEGER DEFAULT 0,error TEXT)");
+      db.execSQL("INSERT INTO offline_tasks VALUES('1','failed','[1]',0,'部分章节暂不可用，请稍后重试'),('2','paused','[2]',0,NULL),('3','full','[3]',0,'存储空间不足')");
+      db.setVersion(5);
+     }
+     try(LocalLibrary upgraded=new LocalLibrary(this)){
+      check(OfflineStore.pending(upgraded).equals(java.util.Collections.singletonList("1")),"only failed downloads auto-resume");
+      check(new OfflineStore(upgraded,"2").plan.size()==1,"pause retains original range");
+     }
+     Log.i("DogOffline","PASS upgrade");finish();return;
+    }
     if("seed".equals(getIntent().getStringExtra("mode"))){
      try(LocalLibrary old=new LocalLibrary(this)){
       SQLiteDatabase db=old.getWritableDatabase();
@@ -28,7 +42,7 @@ public final class OfflineChecks extends Activity {
     SQLiteDatabase db=lib.getWritableDatabase();
     String mode=getIntent().getStringExtra("mode");
     if("seed".equals(mode)){
-     check(db.getVersion()==5&&lib.hasChapter("802","1"),"migration preserves cached chapters");
+     check(db.getVersion()==6&&lib.hasChapter("802","1"),"migration preserves cached chapters");
      lib.chapter("801","1",chapter(1));
      db.execSQL("UPDATE chapters SET bytes=?,used=1",new Object[]{LocalLibrary.CACHE_LIMIT-500});
      lib.chapter("801","2",chapter(2));
@@ -73,6 +87,35 @@ public final class OfflineChecks extends Activity {
      store.delete(this);
      check(lib.bookmark("123","8",0)&&lib.progress("123")!=null,"retained bookmark and progress");
      for(int i=8;i<=57;i++)lib.chapter("123",""+i,chapter(i));
+    }else if("transient".equals(mode)){
+     JSONArray dir=new JSONArray();
+     for(int i=1;i<=6;i++)dir.put(new JSONObject().put("id",""+i));
+     OfflineStore store=new OfflineStore(lib,"321");
+     store.schedule("模拟重试",dir,0,6);
+     OfflineService.Job job=new OfflineService.Job("321");
+     OfflineService.jobs.put("321",job);
+     int[] attempts=new int[7];long[] previous={0};
+     NovelApi api=new NovelApi(this,lib);
+     api.chapterFetcher=(book,id)->{
+      long now=android.os.SystemClock.elapsedRealtime();
+      check(now-previous[0]>=OfflineService.CHAPTER_GAP_MS,"requests too close");
+      previous[0]=now;
+      int i=Integer.parseInt(id);
+      if(attempts[i]==0&&i>1)check(attempts[i-1]>0,"directory order");
+      attempts[i]++;
+      if(i<=3&&attempts[i]==1||i==1&&attempts[i]==2)throw new java.io.IOException("temporary");
+      if(i==2&&attempts[i]==2)check(attempts[6]==1,"later chapters must not stall");
+      return chapter(i);
+     };
+     OfflineService.runJob(job,lib,api,()->{});
+     OfflineService.pause("321");
+     check(new OfflineStore(lib,"321").saved.size()==6&&!OfflineStore.pending(lib).contains("321"),"all missing chapters retried");
+     check(java.util.Arrays.equals(attempts,new int[]{0,3,2,2,1,1,1}),"no repeated successful downloads");
+     store.delete(this);
+     store.schedule("模拟暂停",dir,0,6);store.setAutomatic(false);
+     check(!OfflineStore.pending(lib).contains("321"),"paused task not scheduled");
+     store.delete(this);
+     Log.i("DogOffline","PASS transient");finish();return;
     }else if("restart".equals(mode)){
      db.delete("chapters",null,null);
      OfflineStore store=new OfflineStore(lib,"123");
@@ -82,7 +125,7 @@ public final class OfflineChecks extends Activity {
      lib.directory("123",dir);
     }else if("retry".equals(mode)){
      OfflineStore store=new OfflineStore(lib,"123");
-     check(store.error!=null&&store.done==86&&store.plan.size()==87,"only new chapter missing");
+     check(store.automatic&&store.done==86&&store.plan.size()==87,"only new chapter missing");
      lib.chapter("123","87",chapter(87));
     }else if("verify".equals(mode)){
      OfflineStore store=new OfflineStore(lib,"123");

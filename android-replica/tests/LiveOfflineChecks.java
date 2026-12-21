@@ -18,7 +18,12 @@ public final class LiveOfflineChecks extends Activity {
   new Thread(()->{
    try(LocalLibrary lib=new LocalLibrary(this)){
     NovelApi api=new NovelApi(this,lib);
-    if("download".equals(mode)){
+    if("prepare".equals(mode)){
+     JSONArray dir=api.directory(BOOK,true);
+     check(dir.length()==15,"directory count");
+     api.chapter(BOOK,dir.getJSONObject(0).getString("id"));
+     startActivity(new Intent(this,ReaderActivity.class).putExtra("book_id",BOOK).putExtra("book_name",TITLE));
+    }else if("download".equals(mode)){
      JSONArray dir=api.directory(BOOK,true);
      check(dir.length()==15,"directory count");
      OfflineStore store=new OfflineStore(lib,BOOK);
