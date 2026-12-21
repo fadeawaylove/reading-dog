@@ -36,12 +36,20 @@ final class ParagraphCommentApi {
   if(cached!=null&&!cached.stale&&(existing==null||
       cached.value.optString("text").equals(existing.optString("text"))))return cached.value;
 
+  // Offline readers may never issue the chapter GET that normally repairs an expired profile.
+  JSONObject prior=api.profile("content");
   try{return refreshMapping(book,chapter,active,mappingKey);}
   catch(NovelApi.EmptyResponse failure){
    if(!active.getAsBoolean())throw failure;
    Thread.sleep(750);
    if(!active.getAsBoolean())throw failure;
-   return refreshMapping(book,chapter,active,mappingKey);
+   try{return refreshMapping(book,chapter,active,mappingKey);}
+   catch(NovelApi.EmptyResponse repeated){
+    // Reuse any concurrent recovery and the same cooldown as ordinary reading.
+    if(!active.getAsBoolean()||!api.refreshContentProfile(prior))throw repeated;
+    if(!active.getAsBoolean())throw new IOException("Cancelled");
+    return refreshMapping(book,chapter,active,mappingKey);
+   }
   }
  }
  JSONObject refreshMapping(String book,String chapter,java.util.function.BooleanSupplier active,String mappingKey)throws Exception{

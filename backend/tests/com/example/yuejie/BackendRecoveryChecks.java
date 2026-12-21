@@ -78,6 +78,31 @@ public final class BackendRecoveryChecks {
  NovelApi stale=new NovelApi(ctx,db,wire);stale.sessionKey=key;stale.keyIdentity="1111";int oldKeys=keys[0];stale.chapter("123","222");ok(keys[0]==oldKeys+1&&!stale.keyIdentity.equals("1111"),"stale client rebinds key to new identity");record("content_identity_key_binding",true);
  profiles.edit().putString("content",original.toString()).remove("content_reinitialized_at").commit();alwaysEmpty[0]=true;registrations[0]=0;keys[0]=0;batches[0]=0;try{new NovelApi(ctx,db,wire).chapter("123","333");throw new AssertionError("expected persistent empty failure");}catch(NovelApi.EmptyResponse expected){}ok(registrations[0]==1&&batches[0]==2,"persistent failure bounded to one retry");int oldBatches=batches[0];try{new NovelApi(ctx,db,wire).chapter("123","444");throw new AssertionError("expected cooldown failure");}catch(NovelApi.EmptyResponse expected){}ok(registrations[0]==1&&batches[0]==oldBatches+1,"cooldown prevents repeated initialization");record("content_recovery_bounded_and_rate_limited",true);
  alwaysEmpty[0]=false;registerEmpty[0]=true;profiles.edit().putString("content",original.toString()).remove("content_reinitialized_at").commit();registrations[0]=0;new NovelApi(ctx,db,wire).chapter("123","555");ok(registrations[0]==1,"registerkey empty recovers");record("registerkey_empty_response_recovered",true);
+ // Downloaded chapters go straight to metadata, without a normal chapter GET to repair the profile.
+ profiles.edit().putString("content",original.toString()).remove("content_reinitialized_at").commit();
+ registrations[0]=0;batches[0]=0;
+ ParagraphCommentApi offline=new ParagraphCommentApi(ctx,new LocalLibrary(),wire);
+ ExecutorService readers=Executors.newFixedThreadPool(3);
+ try{
+  List<Future<JSONObject>> mappings=new ArrayList<>();
+  for(int i=0;i<3;i++)mappings.add(readers.submit(()->offline.metadata("123","777")));
+  for(var mapping:mappings){
+   JSONObject resolved=mapping.get(8,TimeUnit.SECONDS);
+   ok(resolved.getString("item_version").equals("v1")&&resolved.getString("text").equals("恢复后的正文。"),"offline mapping recovers without loading body first");
+  }
+  ok(registrations[0]==1&&batches[0]==3,"concurrent readers reuse one recovery and verified mapping");
+ }finally{readers.shutdownNow();}
+ profiles.edit().remove("content_reinitialized_at").commit();
+ registrations[0]=0;batches[0]=0;alwaysEmpty[0]=true;
+ ParagraphCommentApi outage=new ParagraphCommentApi(ctx,new LocalLibrary(),wire);
+ for(int i=0;i<2;i++){
+  try{outage.metadata("123","777");throw new AssertionError("expected mapping failure");}
+  catch(NovelApi.EmptyResponse expected){
+   ok(registrations[0]==1&&batches[0]==3+2*i,"persistent mapping failure bounded by shared cooldown");
+  }
+ }
+ alwaysEmpty[0]=false;
+ ok(outage.metadata("123","777").getString("item_version").equals("v1"),"failed mapping never cached");
  final int[] lookups={0},pages={0};
  NovelApi.Transport intermittent=(url,headers,body)->{
   if(url.contains("directory/all_items")&&++lookups[0]==1)throw new NovelApi.EmptyResponse();
@@ -89,7 +114,7 @@ public final class BackendRecoveryChecks {
  };
  ParagraphCommentApi transientApi=new ParagraphCommentApi(ctx,new LocalLibrary(),intermittent);
  transientApi.metadata("123","777");
- ok(lookups[0]==3,"empty metadata response retried and version verified");
+ ok(lookups[0]==3&&registrations[0]==1,"transient metadata failure retried without reinitialization");
  transientApi.comments("123","777","v1","1","","恢复后的正文。");
  transientApi.comments("123","777","v1","1","","恢复后的正文。");
  ok(pages[0]==2,"empty page retried, validated page reused");
