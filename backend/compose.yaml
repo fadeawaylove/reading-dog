@@ -2,16 +2,16 @@ name: reading-dog-backend
 services:
   app:
     build: .
-    image: reading-dog-backend:0.24
+    image: reading-dog-backend:ip
     restart: unless-stopped
     init: true
     ports:
-      - "127.0.0.1:18082:3000"
+      - "18082:3000"
     env_file: .env
     environment:
       DATA_DIR: /data
       ASSETS_DIR: /app/assets
-      PUBLIC_ORIGIN: https://reader.fadeaway.ltd
+      PUBLIC_ORIGIN: http://47.117.47.54:18082
     volumes:
       - ./data:/data
     mem_limit: 256m

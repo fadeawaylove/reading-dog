@@ -10,7 +10,7 @@ Java 17 HTTP 服务，提供单人多设备同步、自有更新及字体下载�
 
 固定依赖：org.json 20240303、sqlite-jdbc 3.45.3.0、jsoup 1.17.2、slf4j 2.0.13。下载到忽略的 build/lib；构建提取 Linux x86_64 SQLite 原生库，避免只读容器运行时解压失败。本部署面向目标机器的 amd64 架构。
 
-部署 Dockerfile、compose.yaml、assets 和 build 产物到 `/opt/reading-dog-backend`，配置 `.env` 的 `ACCESS_TOKEN`（至少 32 字符）。创建 UID/GID 10001 可写的 data 后 `docker compose up -d --build`。镜像仅含 JRE 和编译产物，运行用户无 root 权限、根文件系统只读、内存上限 256 MiB。
+部署 Dockerfile、compose.yaml、assets 和 build 产物到 `/opt/reading-dog-backend`，配置 `.env` 的 `ACCESS_TOKEN`（至少 32 字符）。创建 UID/GID 10001 可写的 data 后 `docker compose up -d --build`。镜像仅含 JRE 和编译产物，运行用户无 root 权限、根文件系统只读、内存上限 256 MiB。当前 IP 部署通过 `http://47.117.47.54:18082` 访问，未配置域名和 TLS，仅适合受控自用网络。
 
 ## 接口
 

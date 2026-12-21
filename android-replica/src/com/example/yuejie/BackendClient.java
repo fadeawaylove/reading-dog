@@ -8,11 +8,11 @@ import java.util.*;
 
 /** Sync and application resources only. Private credentials are injected from an ignored asset. */
 final class BackendClient {
-  static final String ORIGIN="https://reader.fadeaway.ltd";
+  static final String ORIGIN="http://47.117.47.54:18082";
   private static String token;
   static synchronized String token(Context c)throws Exception{if(token==null)try(InputStream in=c.getAssets().open("backend-private.json")){token=new JSONObject(new String(ProtocolCrypto.read(in),"UTF-8")).getString("token");}return token;}
   static HttpURLConnection open(Context c,String address)throws Exception{
-    URI u=new URI(address);if(!"https".equals(u.getScheme())||!"reader.fadeaway.ltd".equals(u.getHost())||u.getUserInfo()!=null||u.getPort()!=-1||u.getFragment()!=null)throw new IOException("服务地址无效");
+    URI u=new URI(address);if(!"http".equals(u.getScheme())||!"47.117.47.54".equals(u.getHost())||u.getPort()!=18082||u.getUserInfo()!=null||u.getFragment()!=null)throw new IOException("服务地址无效");
     HttpURLConnection con=(HttpURLConnection)u.toURL().openConnection();con.setInstanceFollowRedirects(false);con.setConnectTimeout(12000);con.setReadTimeout(45000);con.setRequestProperty("Authorization","Bearer "+token(c));return con;
   }
   static JSONObject request(Context c,String path,JSONObject body)throws Exception{

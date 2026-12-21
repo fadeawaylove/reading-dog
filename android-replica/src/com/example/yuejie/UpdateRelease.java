@@ -45,7 +45,7 @@ final class UpdateRelease {
 
     static void requireAssetUrl(String url)throws Exception {
         URI u=new URI(url);
-        if(!"https".equals(u.getScheme())||!"reader.fadeaway.ltd".equals(u.getHost())||u.getUserInfo()!=null||u.getPort()!=-1||u.getQuery()!=null||u.getFragment()!=null||!isBackupUrl(url))throw new IOException("更新附件地址无效");
+        if(!"http".equals(u.getScheme())||!"47.117.47.54".equals(u.getHost())||u.getPort()!=18082||u.getUserInfo()!=null||u.getQuery()!=null||u.getFragment()!=null||!isBackupUrl(url))throw new IOException("更新附件地址无效");
     }
     String backupUrl(String file){return BACKUP+"/"+version+"/"+file;}
     static boolean isBackupUrl(String address){return address.startsWith(BACKUP+"/")&&address.substring(BACKUP.length()).matches("/[0-9]{1,9}(?:\\.[0-9]{1,9}){0,3}/(?:reading-dog-[0-9]{1,9}(?:\\.[0-9]{1,9}){0,3}\\.apk|SHA256SUMS\\.txt)");}

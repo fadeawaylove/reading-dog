@@ -32,7 +32,7 @@ final class ReaderFonts {
  synchronized String key(String id){return available(id)?id+":"+state(id).font.sha256:"system-v1";}
  void observe(Runnable listener){listeners.add(listener);listener.run();}void remove(Runnable listener){listeners.remove(listener);}
  void changed(){main.post(()->{for(Runnable r:new ArrayList<>(listeners))r.run();});}
- static HttpURLConnection openPublic(String address)throws Exception{URI uri=new URI(address);if(!address.startsWith(BackendClient.ORIGIN+"/fonts/")||uri.getUserInfo()!=null||uri.getPort()!=-1||uri.getQuery()!=null||uri.getFragment()!=null)throw new IOException("字体下载地址无效");HttpURLConnection c=(HttpURLConnection)uri.toURL().openConnection();c.setConnectTimeout(12000);c.setReadTimeout(20000);c.setInstanceFollowRedirects(false);return c;}
+ static HttpURLConnection openPublic(String address)throws Exception{URI uri=new URI(address);if(!address.startsWith(BackendClient.ORIGIN+"/fonts/")||uri.getUserInfo()!=null||uri.getPort()!=18082||uri.getQuery()!=null||uri.getFragment()!=null)throw new IOException("字体下载地址无效");HttpURLConnection c=(HttpURLConnection)uri.toURL().openConnection();c.setConnectTimeout(12000);c.setReadTimeout(20000);c.setInstanceFollowRedirects(false);return c;}
  synchronized void download(String id){State s=state(id);if(s.downloading||available(id))return;int generation=++s.generation;s.downloading=true;s.received=0;s.error="";changed();io.execute(()->download(s,generation));}
  private void requireActive(State s,int generation)throws IOException{synchronized(this){if(generation!=s.generation)throw new IOException("已取消");}}
  private void download(State s,int generation){Font f=s.font;File partial=new File(folder,f.file+"."+generation+".part");HttpURLConnection connection=null;

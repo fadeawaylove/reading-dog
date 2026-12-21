@@ -1,6 +1,6 @@
 # 阅读狗私有后端与版本发布
 
-v0.30 起小说内容与图片由手机直连番茄；同步、检查更新、APK 与校验文件继续使用 `https://reader.fadeaway.ltd`，不再创建 GitHub Release，也不向旧备用站上传。既有历史 Release 和下载站保留为历史资料。
+v0.30 起小说内容与图片由手机直连番茄；当前自用部署通过 `http://47.117.47.54:18082` 提供同步、检查更新、APK 与校验文件，不配置域名和 TLS，也不创建 GitHub Release。既有历史 Release 和下载站保留为历史资料。
 
 首次迁移需要手动覆盖安装 v0.24（保留原签名及数据），旧版应用不会自动发现新的私有更新源。之后进入「关于阅读狗 → 检查更新」。
 
@@ -37,7 +37,7 @@ python deploy/publish-release.py --password
 
 ## 后端运维
 
-服务器目录 `/opt/reading-dog-backend`，独立 Compose 项目 `reading-dog-backend`。后端端口仅绑定 `127.0.0.1:18082`，由现有 `vpn-next-gateway` 转发阅读域名。网关配置变更先备份、运行 `nginx -t`，再平滑重载。共享现有通配符证书及其自动续期，不修改 VPN 路由。
+服务器目录 `/opt/reading-dog-backend`，独立 Compose 项目 `reading-dog-backend`。当前后端直接监听 `0.0.0.0:18082`，通过 `http://47.117.47.54:18082` 访问，不配置域名、证书或网关转发。该方式只适合受控自用网络，公网传输不具备 TLS 保密性。
 
 ```sh
 cd /opt/reading-dog-backend
