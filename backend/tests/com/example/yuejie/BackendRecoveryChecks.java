@@ -5,8 +5,69 @@ public final class BackendRecoveryChecks {
  int checks;
  void ok(boolean yes,String label){if(!yes)throw new AssertionError(label);checks++;}
  void record(String label,Object value){}
- public static void main(String[] args)throws Exception{BackendRecoveryChecks c=new BackendRecoveryChecks();c.contentRecovery();c.statsCache();c.partialStats();System.out.println("PASS "+c.checks+" backend upstream recovery checks");}
+ public static void main(String[] args)throws Exception{BackendRecoveryChecks c=new BackendRecoveryChecks();c.runChecks();System.out.println("PASS "+c.checks+" backend upstream recovery checks");}
  JSONObject fakeProfile(NovelApi client,String iid)throws Exception{JSONObject p=client.asset("content-defaults.json");JSONArray a=new JSONArray().put(new JSONArray().put("iid").put(iid)).put(new JSONArray().put("device_id").put("987654321001"));JSONArray original=p.getJSONArray("query_defaults");for(int i=0;i<original.length();i++)a.put(original.get(i));p.put("query_defaults",a);return p;}
+ ParagraphCommentApi.Stats settled(ParagraphCommentApi api,String book,String chapter,String version)throws Exception{
+  long end=System.nanoTime()+TimeUnit.SECONDS.toNanos(6);
+  while(System.nanoTime()<end){
+   var result=api.stats(book,chapter,version);
+   if(result.status().equals("HIT"))return result;
+   Thread.sleep(20);
+  }
+  throw new AssertionError("no confirmed cache");
+ }
+ void runChecks()throws Exception{
+  BackendContext ctx=new BackendContext(Files.createTempDirectory("reading-dog-retry-"),Path.of("backend/assets"));
+  LocalLibrary db=new LocalLibrary();
+  ctx.getBackendPrefs("api_profiles",0).edit().putString("content",fakeProfile(new NovelApi(ctx,db),"1111").toString()).commit();
+  AtomicInteger calls=new AtomicInteger();
+  CountDownLatch failed=new CountDownLatch(1),retried=new CountDownLatch(1);
+  ParagraphCommentApi api=new ParagraphCommentApi(ctx,db,(url,h,b)->{
+   int n=calls.incrementAndGet();
+   if(n==2){failed.countDown();throw new java.io.IOException("temporary failure");}
+   if(n==3)retried.countDown();
+   JSONObject raw=new JSONObject().put(n==1?"1":"2",new JSONObject().put("count",n));
+   return new JSONObject().put("code",0).put("data",new JSONObject().put("data",raw)).toString();
+  });
+  api.stats("123","777","v1");
+  ok(failed.await(4,TimeUnit.SECONDS),"confirmation failed as simulated");
+  ok(api.stats("123","777","v1").counts().optInt("1")==1,"keep first response during retry delay");
+  contentRecovery();firstRead();statsCache();partialStats();
+  ok(retried.await(35,TimeUnit.SECONDS),"background retry without reader traffic");
+  JSONObject merged=settled(api,"123","777","v1").counts();
+  ok(calls.get()==3&&merged.optInt("1")==1&&merged.optInt("2")==3,"retry merges original response once");
+ }
+ void firstRead()throws Exception{
+  BackendContext ctx=new BackendContext(Files.createTempDirectory("reading-dog-first-"),Path.of("backend/assets"));
+  LocalLibrary db=new LocalLibrary();
+  ctx.getBackendPrefs("api_profiles",0).edit().putString("content",fakeProfile(new NovelApi(ctx,db),"1111").toString()).commit();
+  AtomicInteger calls=new AtomicInteger();
+  CountDownLatch started=new CountDownLatch(1),release=new CountDownLatch(1);
+  long[] times=new long[2];
+  ParagraphCommentApi api=new ParagraphCommentApi(ctx,db,(url,headers,body)->{
+   int n=calls.incrementAndGet();
+   JSONObject raw=new JSONObject();
+   if(n==1){
+    raw.put("1",new JSONObject().put("count",7)).put("2",new JSONObject().put("count",3)).put("3",new JSONObject().put("count",5));
+    times[0]=System.nanoTime();
+   }else{
+    times[1]=System.nanoTime();started.countDown();
+    if(!release.await(5,TimeUnit.SECONDS))throw new AssertionError("foreground waiting on verification");
+    raw.put("1",new JSONObject().put("count",4)).put("2",new JSONObject().put("count",0)).put("4",new JSONObject().put("count",9));
+   }
+   return new JSONObject().put("code",0).put("data",new JSONObject().put("data",raw)).toString();
+  });
+  JSONObject first=api.stats("123","777","v1").counts();
+  try{
+   ok(first.optInt("1")==7&&calls.get()==1,"first result returned directly");
+   ok(started.await(4,TimeUnit.SECONDS),"cold chapter schedules second fetch");
+   ok(times[1]-times[0]>=TimeUnit.MILLISECONDS.toNanos(990),"wait one second before confirmation");
+   for(int i=0;i<10;i++)ok(api.stats("123","777","v1").counts().similar(first),"no extra fetch while verifying");
+  }finally{release.countDown();}
+  JSONObject merged=settled(api,"123","777","v1").counts();
+  ok(merged.optInt("1")==4&&merged.optInt("2")==3&&merged.optInt("3")==5&&merged.optInt("4")==9,"merge union using latest positive counts");
+  ok(first.optInt("1")==7&&!first.has("4")&&calls.get()==2,"first response unchanged and exactly two requests");
+ }
  void statsCache()throws Exception{
   BackendContext ctx=new BackendContext(Files.createTempDirectory("reading-dog-stats-"),Path.of("backend/assets"));
   LocalLibrary db=new LocalLibrary();
@@ -29,12 +90,14 @@ public final class BackendRecoveryChecks {
   ParagraphCommentApi api=new ParagraphCommentApi(ctx,db,wire);
   String key=ParagraphCommentApi.key("stats","123","777","v1","","");
   ok(api.stats("123","777","v1").status().equals("MISS"),"first load");
+  settled(api,"123","777","v1");
   long written=System.currentTimeMillis()-599000;
   api.cache.times.put(key,written);
   for(int i=0;i<19;i++)ok(api.stats("123","777","v1").counts().getLong("1")==7,"repeat count");
-  ok(calls.get()==1&&api.cache.times.get(key)==written,"20 reads one upstream call without extending TTL");
+  ok(calls.get()==2&&api.cache.times.get(key)==written,"20 reads share two cold fetches without extending TTL");
   api.stats("123","777","v2");api.stats("456","777","v1");api.stats("123","778","v1");
-  ok(calls.get()==4,"version book and chapter isolated");
+  settled(api,"123","777","v2");settled(api,"456","777","v1");settled(api,"123","778","v1");
+  ok(calls.get()==8,"version book and chapter isolated");
   long expired=System.currentTimeMillis()-600000;
   api.cache.times.put(key,expired);
   ok(!api.cache.get(key).stale,"other cache types retain 30 minute lifetime");
@@ -44,12 +107,12 @@ public final class BackendRecoveryChecks {
    ok(result.status().equals("STALE")&&result.counts().getLong("1")==7&&api.cache.times.get(key)==expired,"stale fallback without renewal "+invalid);
   }
   count[0]=12;
-  ok(api.stats("123","777","v1").counts().getLong("1")==12&&calls.get()==9,"refresh succeeds after outage");
+  ok(api.stats("123","777","v1").counts().getLong("1")==12&&calls.get()==13,"refresh succeeds after outage");
   count[0]=-1;
   try{api.stats("123","999","v1");throw new AssertionError("cold failure masked");}
   catch(java.io.IOException expected){ok(true,"cold failure propagates");}
   count[0]=-2;
-  ok(api.stats("123","999","v1").counts().length()==0&&api.stats("123","999","v1").status().equals("HIT"),"legitimate empty chapter cached");
+  ok(api.stats("123","999","v1").counts().length()==0&&settled(api,"123","999","v1").counts().length()==0,"legitimate empty chapter cached");
   count[0]=17;
   int before=calls.get();
   ExecutorService pool=Executors.newFixedThreadPool(4);
@@ -61,6 +124,8 @@ public final class BackendRecoveryChecks {
    release.countDown();
    for(var read:reads)ok(read.get(5,TimeUnit.SECONDS).counts().getLong("1")==17,"concurrent result");
    ok(calls.get()==before+1,"concurrent devices share one fetch");
+   settled(api,"123","888","v1");
+   ok(calls.get()==before+2,"one confirmation across concurrent devices");
   }finally{release.countDown();pool.shutdownNow();}
  }
  void partialStats()throws Exception{

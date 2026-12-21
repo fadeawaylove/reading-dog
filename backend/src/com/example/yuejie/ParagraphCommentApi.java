@@ -94,10 +94,11 @@ final class ParagraphCommentApi {
   for(String id:counts.keySet())if(counts.optLong(id)>0)return true;
   return false;
  }
- private static final ThreadPoolExecutor confirmations=new ThreadPoolExecutor(1,1,0,TimeUnit.SECONDS,
-     new ArrayBlockingQueue<>(16),task->{
-      Thread t=new Thread(task,"paragraph-confirmation");t.setDaemon(true);return t;
-     });
+ // Bound outstanding work, including delayed retries, without sleeping on the network worker.
+ private static final Semaphore confirmationSlots=new Semaphore(17);
+ private static final ScheduledExecutorService confirmations=Executors.newSingleThreadScheduledExecutor(task->{
+  Thread t=new Thread(task,"paragraph-confirmation");t.setDaemon(true);return t;
+ });
  private final ConcurrentMap<String,Stats> verifying=new ConcurrentHashMap<>();
 
  private JSONObject fetchStats(String chapter,String version)throws Exception{
@@ -145,41 +146,56 @@ final class ParagraphCommentApi {
    suspect.add(id);
    out.put(id,old.value.getLong(id));
   }
-  if(suspect.isEmpty()){
+  if(old!=null&&suspect.isEmpty()){
    cache.put(k,out);
    return new Stats(out,"MISS");
   }
-  anomaly(k,"event=partial missing="+(suspect.size()-zeros)+" zero="+zeros+" paragraphs="+suspect.stream().limit(16).toList());
+  boolean initial=old==null;
+  if(!initial)anomaly(k,"event=partial missing="+(suspect.size()-zeros)+" zero="+zeros+" paragraphs="+suspect.stream().limit(16).toList());
   Stats guarded=new Stats(out,"VERIFYING");
-  verifying.put(k,guarded);
-  try{
-   confirmations.execute(()->confirmStats(k,chapter,version,suspect,guarded));
-  }catch(RejectedExecutionException busy){
-   deferConfirmation(k,guarded,"queue_full");
-   verifying.remove(k);
-  }
-  return guarded;
+  if(confirmationSlots.tryAcquire()){
+   verifying.put(k,guarded);
+   confirmations.schedule(()->confirmStats(k,chapter,version,suspect,guarded,initial),initial?1000:750,TimeUnit.MILLISECONDS);
+  }else deferConfirmation(k,guarded,"queue_full");
+  return initial?new Stats(out,"MISS"):guarded;
  }
  private void deferConfirmation(String k,Stats guarded,String reason){
   anomaly(k,"event=confirmation_failed action=keep reason="+reason);
   cache.put(k,guarded.counts(),STATS_TTL-TimeUnit.SECONDS.toMillis(30));
  }
- private void confirmStats(String k,String chapter,String version,Set<String> suspect,Stats guarded){
+ private void confirmStats(String k,String chapter,String version,Set<String> suspect,Stats guarded,boolean allowRetry){
+  boolean retryScheduled=false;
   try{
-   Thread.sleep(750);
    JSONObject next=fetchStats(chapter,version);
-   if(!positive(next)){deferConfirmation(k,guarded,"whole_empty");return;}
+   // An empty suspect set means there was no prior cache. Both samples can legitimately be empty.
+   if(!suspect.isEmpty()&&!positive(next)){deferConfirmation(k,guarded,"whole_empty");return;}
    // Only two consecutive losses may remove a bubble. Do not mutate an in-flight HTTP response.
    JSONObject merged=new JSONObject(guarded.counts().toString());
    for(String id:next.keySet())if(next.getLong(id)>0)merged.put(id,next.getLong(id));
+   if(suspect.isEmpty()){
+    cache.put(k,merged);
+    int added=0,kept=0;
+    for(String id:merged.keySet())if(merged.optLong(id)>0){
+     if(guarded.counts().optLong(id)==0)added++;
+     if(next.optLong(id)==0)kept++;
+    }
+    if(added+kept>0)anomaly(k,"event=initial_merge added="+added+" retained="+kept);
+    return;
+   }
    List<String> removed=new ArrayList<>();
    for(String id:suspect)if(next.optLong(id)==0){merged.remove(id);removed.add(id);}
    cache.put(k,merged);
    anomaly(k,"event=confirmed restored="+(suspect.size()-removed.size())+" removed="+removed.size()+" removed_ids="+removed.stream().limit(16).toList());
   }catch(Exception e){
    if(e instanceof InterruptedException)Thread.currentThread().interrupt();
-   deferConfirmation(k,guarded,e.getClass().getSimpleName());
-  }finally{verifying.remove(k);}
+   if(allowRetry&&!(e instanceof InterruptedException)){
+    anomaly(k,"event=initial_retry reason="+e.getClass().getSimpleName());
+    confirmations.schedule(()->confirmStats(k,chapter,version,suspect,guarded,false),30,TimeUnit.SECONDS);
+    retryScheduled=true;
+   }else deferConfirmation(k,guarded,e.getClass().getSimpleName());
+  }finally{
+   if(!retryScheduled){verifying.remove(k);confirmationSlots.release();}
+  }
  }
  static String secure(String url){return url.startsWith("http://")?"https://"+url.substring(7):url;}
  // The list summary may include paragraph terminators absent from extracted <p> text.
