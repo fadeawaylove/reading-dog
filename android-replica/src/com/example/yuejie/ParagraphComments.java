@@ -16,7 +16,7 @@ final class ParagraphComments {
  boolean mappingStale;
  void metadataChanged(JSONObject value){String next=value.optString("item_version");if(layer!=null&&!panelVersion.equals(next))dismiss();metadata=value;version=next;mappingStale=false;}
  boolean versionProblem(Exception error){String message=error==null?"":error.getMessage();return message!=null&&(message.contains("正文版本")||message.contains("正文已更新")||message.contains("映射不一致"));}
- void mappingInvalid(String id){if(!id.equals(chapterId))return;mappingStale=true;stopWarm();snapshots.remove(id);chapterCounts.remove(id);api.cache.remove(ParagraphCommentApi.key("mapping",a.bookId,id,"","",""));cache().prune();if(layer!=null){loading=false;pageFailed=true;status.setText("正文版本已变化 · 请重新验证段评");footer.setText("点击重新验证");footer.setOnClickListener(view->{dismiss();retry();});}}
+ void mappingInvalid(String id){if(!id.equals(chapterId))return;cancelVerification();mappingStale=true;stopWarm();snapshots.remove(id);chapterCounts.remove(id);api.cache.remove(ParagraphCommentApi.key("mapping",a.bookId,id,"","",""));cache().prune();if(layer!=null){loading=false;pageFailed=true;status.setText("正文版本已变化 · 请重新验证段评");footer.setText("点击重新验证");footer.setOnClickListener(view->{dismiss();retry();});}}
  void nearby(){
   if(closed||mappingStale||layer!=null||!a.foreground||!a.settings.comments||!a.settings.commentPrefetch||a.surface==null||a.surface.frame==null||a.chapter==null)return;
   ReaderSurface.Frame frame=a.surface.frame;int at=frame.pageIndex,end=Math.min(frame.layout.pages.size()-1,at+2);ReaderPaginator.Page first=frame.layout.pages.get(at),last=frame.layout.pages.get(end);
@@ -78,7 +78,7 @@ final class ParagraphComments {
    }
    nearby();return;
   }
-  cancelRetry();dismiss();attached=id;chapterId=id;metadata=null;stats=null;version="";mappingStale=false;counts.clear();error="";int token=++generation;if(task!=null)task.cancel(false);
+  cancelVerification();cancelRetry();dismiss();attached=id;chapterId=id;metadata=null;stats=null;version="";mappingStale=false;counts.clear();error="";int token=++generation;if(task!=null)task.cancel(false);
   if(!a.settings.comments){stopWarm();a.surface.invalidate();return;}
   ParagraphSnapshot memory=snapshots.get(id);if(memory!=null&&memory.matches(data)){metadataChanged(memory.metadata);setStats(memory.stats);}
   waitingForMapping=1;
@@ -126,26 +126,59 @@ final class ParagraphComments {
   });
  }
  boolean valid(int token,String id){return !closed&&token==generation&&id.equals(chapterId);}
+ // Page entries supersede follow-ups even within the same chapter. Reflows do not.
+ private volatile int statsVisit;
+ private Runnable verification;
+ private static final long[] CHECK_DELAYS={2000,4000,8000,20000,12000};
+ private void cancelVerification(){
+  statsVisit++;
+  if(verification!=null)a.handler.removeCallbacks(verification);
+  verification=null;
+ }
+ private void checkLater(int token,String id,String v,int visit,int attempt){
+  if(attempt>=CHECK_DELAYS.length)return;
+  verification=()->{
+   verification=null;
+   if(valid(token,id)&&visit==statsVisit&&a.foreground&&a.settings.comments&&!mappingStale&&v.equals(version))
+    requestStats(token,id,v,visit,attempt+1);
+  };
+  a.handler.postDelayed(verification,CHECK_DELAYS[attempt]);
+ }
  void loadStats(int token,String id){
-  String v=version;boolean needCache=stats==null;
-  worker.enqueue(CommentExecutor.NEXT,()->valid(token,id),()->{
-   if(!valid(token,id))return;
+  cancelVerification();
+  requestStats(token,id,version,statsVisit,0);
+ }
+ private void requestStats(int token,String id,String v,int visit,int attempt){
+  boolean needCache=stats==null&&attempt==0;
+  java.util.function.BooleanSupplier active=()->valid(token,id)&&visit==statsVisit;
+  // Keep one regular request per committed turn, but drop obsolete background checks.
+  worker.enqueue(attempt==0?CommentExecutor.NEXT:CommentExecutor.NEARBY,
+      ()->valid(token,id)&&(attempt==0||visit==statsVisit),()->{
    try{
     CommentStore.Entry old=needCache?api.cache.get(ParagraphCommentApi.key("stats",a.bookId,id,v,"","")):null;
     if(old!=null)NovelApi.MAIN.post(()->{
-     if(valid(token,id)&&v.equals(version)&&stats==null)setStats(old.value);
+     if(active.getAsBoolean()&&v.equals(version)&&stats==null)setStats(old.value);
     });
-    if(!valid(token,id))return;
-    JSONObject result=api.stats(a.bookId,id,v);
+    if(!valid(token,id)||(attempt>0&&!active.getAsBoolean()))return;
+    ParagraphCommentApi.Stats result=api.readStats(a.bookId,id,v,active);
     NovelApi.MAIN.post(()->{
-     if(valid(token,id)&&v.equals(version)){cancelRetry();error="";setStats(result);}
+     if(!active.getAsBoolean()||!v.equals(version)||mappingStale)return;
+     cancelRetry();error="";
+     ParagraphSnapshot next=new ParagraphSnapshot(metadata,result.counts);
+     if(stats==null||!counts.equals(next.counts))applyStats(next);
+     if(result.verifying)checkLater(token,id,v,visit,attempt);
     });
    }catch(Exception e){
-    NovelApi.MAIN.post(()->{if(v.equals(version))recover(token,id,()->loadStats(token,id));});
+    NovelApi.MAIN.post(()->{
+     if(!active.getAsBoolean()||!v.equals(version))return;
+     if(attempt>0)checkLater(token,id,v,visit,attempt);
+     else recover(token,id,()->loadStats(token,id));
+    });
    }
   });
  }
- void setStats(JSONObject value){stats=value;ParagraphSnapshot snapshot=new ParagraphSnapshot(metadata,value);counts.clear();counts.putAll(snapshot.counts);chapterCounts.put(chapterId,snapshot.counts);snapshots.put(chapterId,snapshot);a.commentsChanged();a.surface.invalidate();nearby();}
+ void setStats(JSONObject value){applyStats(new ParagraphSnapshot(metadata,value));}
+ void applyStats(ParagraphSnapshot snapshot){stats=snapshot.stats;counts.clear();counts.putAll(snapshot.counts);chapterCounts.put(chapterId,snapshot.counts);snapshots.put(chapterId,snapshot);a.commentsChanged();a.surface.invalidate();nearby();}
  Map<Integer,Long> counts(String id){return id.equals(chapterId)?counts:chapterCounts.getOrDefault(id,Collections.emptyMap());}
  void retry(){attached="";attach(a.chapter);}
  void open(int start){if(mappingStale){retry();return;}if(metadata==null||!a.settings.comments||a.surface.animating())return;JSONArray paras=metadata.optJSONArray("paragraph_meta");JSONObject chosen=null;for(int i=0;paras!=null&&i<paras.length();i++){JSONObject p=paras.optJSONObject(i);if(p.optInt("start",-1)==start){chosen=p;break;}}if(chosen==null)return;dismiss();a.hideOverlays();a.surface.cancelAnimation();paraId=chosen.optString("id");paraText=chosen.optString("text");cursor="";more=true;loading=false;seen.clear();imageUrls.clear();panelGeneration++;panelVersion=version;panelPages.clear();pageEpoch++;
@@ -199,6 +232,6 @@ final class ParagraphComments {
  void closeImage(){if(imageLayer!=null&&layer!=null)layer.removeView(imageLayer);imageLayer=null;}
  boolean back(){if(imageLayer!=null){closeImage();return true;}if(layer!=null){dismiss();return true;}return false;}
  void dismiss(){panelGeneration++;nearbyGeneration++;nearbyWindow="";pageEpoch++;loading=false;panelPages.clear();cache().prune();closeImage();if(layer!=null)a.root.removeView(layer);layer=null;panel=null;rows=null;footer=null;status=null;emptyState=null;commentList=null;adapter=null;displayed.clear();}
- void pause(){cancelRetry();stopWarm();generation++;attached="";dismiss();if(task!=null)task.cancel(false);worker.getQueue().clear();}
+ void pause(){cancelVerification();cancelRetry();stopWarm();generation++;attached="";dismiss();if(task!=null)task.cancel(false);worker.getQueue().clear();}
  void close(){closed=true;pause();worker.shutdownNow();unregisterNetwork();}
 }

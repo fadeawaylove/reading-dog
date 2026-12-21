@@ -71,7 +71,12 @@ final class ParagraphCommentApi {
   return fresh;
  }
  static final long STATS_TTL=TimeUnit.MINUTES.toMillis(10);
- record Stats(JSONObject counts,String status){}
+ record Stats(JSONObject counts,String status,boolean verifying){
+  Stats(JSONObject counts,String status){this(counts,status,false);}
+  JSONObject response(boolean includeVerification){
+   return includeVerification?new JSONObject().put("counts",counts).put("verifying",verifying):counts;
+  }
+ }
  private final ConcurrentMap<String,FutureTask<Stats>> pendingStats=new ConcurrentHashMap<>();
 
  Stats stats(String book,String chapter,String version)throws Exception{
@@ -82,7 +87,7 @@ final class ParagraphCommentApi {
   try{
    if(active==null){work.run();return work.get();}
    Stats result=active.get();
-   return new Stats(result.counts(),"SHARED");
+   return new Stats(result.counts(),"SHARED",result.verifying());
   }catch(ExecutionException e){
    if(e.getCause() instanceof Exception failure)throw failure;
    throw e;
@@ -152,12 +157,13 @@ final class ParagraphCommentApi {
   }
   boolean initial=old==null;
   if(!initial)anomaly(k,"event=partial missing="+(suspect.size()-zeros)+" zero="+zeros+" paragraphs="+suspect.stream().limit(16).toList());
-  Stats guarded=new Stats(out,"VERIFYING");
-  if(confirmationSlots.tryAcquire()){
+  boolean scheduled=confirmationSlots.tryAcquire();
+  Stats guarded=new Stats(out,scheduled?"VERIFYING":"STALE",scheduled);
+  if(scheduled){
    verifying.put(k,guarded);
    confirmations.schedule(()->confirmStats(k,chapter,version,suspect,guarded,initial),initial?1000:750,TimeUnit.MILLISECONDS);
   }else deferConfirmation(k,guarded,"queue_full");
-  return initial?new Stats(out,"MISS"):guarded;
+  return initial?new Stats(out,"MISS",scheduled):guarded;
  }
  private void deferConfirmation(String k,Stats guarded,String reason){
   anomaly(k,"event=confirmation_failed action=keep reason="+reason);

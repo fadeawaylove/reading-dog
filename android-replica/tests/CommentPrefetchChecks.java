@@ -92,6 +92,57 @@ public final class CommentPrefetchChecks extends Instrumentation {
   ok(requests.get()==11,"repagination does not cause a refresh loop");
   comments.api.remote=this::remote;
  }
+ void stayOnPage()throws Exception{
+  AtomicInteger calls=new AtomicInteger();
+  boolean stable=reader.settings.einkStable;
+  JSONObject partial=new JSONObject(statistics.toString());partial.remove("0");
+  long[] time=new long[2];
+  comments.api.remote=(method,request)->{
+   if(!method.equals("comments/stats"))return remote(method,request);
+   if(!request.optBoolean("include_verification"))throw new AssertionError("missing verification flag");
+   int n=calls.incrementAndGet();
+   if(n<=2)time[n-1]=SystemClock.elapsedRealtime();
+   return new JSONObject().put("counts",n==1?partial:statistics).put("verifying",n==1||n==3||n==5||n==6||n==9||n==10||n==11);
+  };
+  ui(()->{reader.settings.einkStable=true;comments.retry();});
+  until(()->calls.get()==1&&!reader.busy&&comments.counts.size()==79&&!reader.surface.pages[1].counts.containsKey(0),"provisional bubbles");
+  int anchor=reader.anchor;String op=version();
+  until(()->calls.get()==2&&!reader.busy&&Long.valueOf(80).equals(reader.surface.pages[1].counts.get(0)),"idle bubble restored");
+  ok(time[1]-time[0]>=1900&&reader.surface.frame.pageIndex==0&&reader.anchor==anchor&&op.equals(version()),"idle follow-up after two seconds restores bubble and preserves progress");
+  ok(reader.surface.frame.layout.commentBubble(reader.surface.frame.layout.pages.get(0).fragments.get(0))!=null,"restored stable bubble is tappable");
+  String key=ParagraphCommentApi.key("stats",BOOK,CHAPTER,"v1","","");
+  ok(comments.api.cache.get(key).value.length()==80&&!comments.api.cache.get(key).value.has("verifying"),"only counts persisted");
+  ui(()->reader.commit(reader.adjacent(1)));
+  until(()->calls.get()==3,"second page provisional");
+  comments.worker.submit(()->{}).get(5,TimeUnit.SECONDS);waitForIdleSync();
+  long generation=reader.surface.pages[1].generation;
+  int revision=reader.revision;
+  until(()->calls.get()==4,"unchanged verification");
+  Thread.sleep(250);
+  ok(reader.surface.pages[1].generation==generation&&reader.revision==revision,"identical verification does not redraw or reflow");
+  ui(()->reader.commit(reader.adjacent(-1)));
+  until(()->calls.get()==5,"return provisional");
+  Thread.sleep(150);
+  ui(()->reader.commit(reader.adjacent(1)));
+  until(()->calls.get()==6,"next page provisional");
+  Thread.sleep(2300);
+  ok(calls.get()==7,"only newest page schedules a verification");
+  ui(()->reader.commit(reader.adjacent(-1)));
+  until(()->calls.get()==8,"settled response");
+  Thread.sleep(2200);
+  ok(calls.get()==8,"settled page stops requesting");
+  ui(()->comments.retry());
+  until(()->calls.get()==9,"provisional before pause");
+  Thread.sleep(150);
+  ui(()->callActivityOnPause(reader));
+  Thread.sleep(2300);
+  ok(calls.get()==9,"paused reader cancels pending verification");
+  ui(()->callActivityOnResume(reader));
+  until(()->calls.get()==12,"slow verification finishes without page turn");
+  ok(reader.anchor==anchor,"slow verification preserves anchor");
+  comments.api.remote=this::remote;
+  ui(()->reader.settings.einkStable=stable);
+ }
  void lateBubbles()throws Exception{
   boolean stable=reader.settings.einkStable;
   int anchor=reader.anchor;
@@ -156,5 +207,5 @@ public final class CommentPrefetchChecks extends Instrumentation {
   }finally{live.set(false);if(NetworkWork.readingRequests.get()>0)NetworkWork.readingRequests.decrementAndGet();queue.shutdownNow();api.cache.close();store.close();}
  }
  void cleanup(){try{for(CountDownLatch latch:held.values())latch.countDown();if(reader!=null)ui(()->reader.finish());if(library!=null){SQLiteDatabase db=library.getWritableDatabase();db.beginTransaction();try{for(String table:new String[]{"books","progress","directories","chapters","bookmarks","library_updates","sync_state","sync_outbox","sync_deferred"})db.delete(table,(table.equals("books")?"id":"book")+"=?",new String[]{BOOK});db.setTransactionSuccessful();}finally{db.endTransaction();}library.close();}SyncEngine.activeBook="";}catch(Exception ignored){}}
- public void onStart(){SyncEngine engine=SyncEngine.get(getTargetContext());SyncEngine.Remote original=engine.remote;engine.remote=(path,body)->{if(path.endsWith("time"))return new JSONObject().put("server_time",System.currentTimeMillis());JSONArray ack=new JSONArray();for(int i=0;i<body.getJSONArray("operations").length();i++)ack.put(body.getJSONArray("operations").getJSONObject(i).getString("id"));return new JSONObject().put("ack",ack).put("changes",new JSONArray()).put("cursor",0).put("more",false);};Throwable failure=null;try{if(!Build.MODEL.contains("sdk"))throw new AssertionError("isolated emulator only");setup();lateBubbles();recoverBubbles();everyPage();int anchor=reader.anchor;String op=version();pageAhead();shortList();staleOffline();lateAndVersion();revalidate();nearby();ok(reader.anchor==anchor&&op.equals(version()),"all comment caching leaves chapter/character anchor and synchronized progress untouched");queueAndFailure();cacheLimit();}catch(Throwable e){failure=e;}finally{cleanup();engine.remote=original;}Bundle b=new Bundle();b.putString("stream",failure==null?"PASS "+checks+" comment prefetch checks":"FAIL "+android.util.Log.getStackTraceString(failure));finish(failure==null?0:1,b);}
+ public void onStart(){SyncEngine engine=SyncEngine.get(getTargetContext());SyncEngine.Remote original=engine.remote;engine.remote=(path,body)->{if(path.endsWith("time"))return new JSONObject().put("server_time",System.currentTimeMillis());JSONArray ack=new JSONArray();for(int i=0;i<body.getJSONArray("operations").length();i++)ack.put(body.getJSONArray("operations").getJSONObject(i).getString("id"));return new JSONObject().put("ack",ack).put("changes",new JSONArray()).put("cursor",0).put("more",false);};Throwable failure=null;try{if(!Build.MODEL.contains("sdk"))throw new AssertionError("isolated emulator only");setup();lateBubbles();recoverBubbles();everyPage();stayOnPage();int anchor=reader.anchor;String op=version();pageAhead();shortList();staleOffline();lateAndVersion();revalidate();nearby();ok(reader.anchor==anchor&&op.equals(version()),"all comment caching leaves chapter/character anchor and synchronized progress untouched");queueAndFailure();cacheLimit();}catch(Throwable e){failure=e;}finally{cleanup();engine.remote=original;}Bundle b=new Bundle();b.putString("stream",failure==null?"PASS "+checks+" comment prefetch checks":"FAIL "+android.util.Log.getStackTraceString(failure));finish(failure==null?0:1,b);}
 }

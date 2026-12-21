@@ -18,6 +18,21 @@ final class ParagraphCommentApi {
    if(!active.getAsBoolean())throw new IOException("Cancelled");JSONObject existing=library.chapter(book,chapter);if(existing==null)throw new IOException("正文尚未加载");CommentStore.Entry cached=cache.get(key("mapping",book,chapter,"","",""));if(cached!=null&&!cached.stale&&cached.value.optString("text").equals(existing.optString("text")))return cached.value;
    JSONObject fresh=(JSONObject)remote.call("comments/metadata",new JSONObject().put("book",book).put("chapter",chapter));if(!active.getAsBoolean())throw new IOException("Cancelled");if(!existing.optString("text").equals(fresh.optString("text")))throw new IOException("正文已更新，请重新打开章节后查看段评");cache.put(key("mapping",book,chapter,"","",""),fresh);return fresh;
  }
- JSONObject stats(String book,String chapter,String version)throws Exception{JSONObject out=(JSONObject)remote.call("comments/stats",new JSONObject().put("book",book).put("chapter",chapter).put("version",version));cache.put(key("stats",book,chapter,version,"",""),out);return out;}
+ static final class Stats {
+  final JSONObject counts;final boolean verifying;
+  Stats(JSONObject counts,boolean verifying){this.counts=counts;this.verifying=verifying;}
+ }
+ JSONObject stats(String book,String chapter,String version)throws Exception{
+  return readStats(book,chapter,version,()->true).counts;
+ }
+ Stats readStats(String book,String chapter,String version,java.util.function.BooleanSupplier active)throws Exception{
+  JSONObject response=(JSONObject)remote.call("comments/stats",new JSONObject().put("book",book)
+      .put("chapter",chapter).put("version",version).put("include_verification",true));
+  // Older servers return just the numeric paragraph IDs. Only counts belong in the offline cache.
+  boolean wrapped=response.has("counts");
+  JSONObject counts=wrapped?response.getJSONObject("counts"):response;
+  if(active.getAsBoolean())cache.put(key("stats",book,chapter,version,"",""),counts);
+  return new Stats(counts,wrapped&&response.optBoolean("verifying"));
+ }
  JSONObject comments(String book,String chapter,String version,String para,String cursor,String expected)throws Exception{JSONObject out=(JSONObject)remote.call("comments/page",new JSONObject().put("book",book).put("chapter",chapter).put("version",version).put("paragraph",para).put("cursor",cursor).put("expected",expected));cache.put(key("page",book,chapter,version,para,cursor),out);return out;}
 }

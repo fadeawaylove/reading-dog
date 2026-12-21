@@ -80,7 +80,7 @@ public final class Server {
       if(path.equals("/api/v1/comments/stats")){
         var stats=comments.stats(body.getString("book"),body.getString("chapter"),body.getString("version"));
         x.getResponseHeaders().set("X-Stats-Cache",stats.status());
-        json(x,200,stats.counts());return;
+        json(x,200,stats.response(body.optBoolean("include_verification")));return;
       }
       if(path.equals("/api/v1/comments/page")){json(x,200,publicJson(comments.comments(body.getString("book"),body.getString("chapter"),body.getString("version"),body.getString("paragraph"),body.optString("cursor"),body.getString("expected"))));return;}
       if(path.matches("^/api/v1/books/[0-9]+/page-metadata$")){json(x,200,new JSONObject().put("items",novel.pageMetadata(body.getString("book"),body.getJSONArray("directory"))));return;}

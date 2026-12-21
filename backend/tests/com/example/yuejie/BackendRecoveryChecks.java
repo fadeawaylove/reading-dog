@@ -57,14 +57,19 @@ public final class BackendRecoveryChecks {
    }
    return new JSONObject().put("code",0).put("data",new JSONObject().put("data",raw)).toString();
   });
-  JSONObject first=api.stats("123","777","v1").counts();
+  var cold=api.stats("123","777","v1");
+  JSONObject first=cold.counts();
+  ok(cold.verifying()&&cold.response(true).getBoolean("verifying")&&cold.response(true).getJSONObject("counts").similar(first),"cold miss reports scheduled verification");
+  ok(cold.response(false).similar(first)&&!first.has("verifying"),"legacy count response unchanged");
   try{
    ok(first.optInt("1")==7&&calls.get()==1,"first result returned directly");
    ok(started.await(4,TimeUnit.SECONDS),"cold chapter schedules second fetch");
    ok(times[1]-times[0]>=TimeUnit.MILLISECONDS.toNanos(990),"wait one second before confirmation");
    for(int i=0;i<10;i++)ok(api.stats("123","777","v1").counts().similar(first),"no extra fetch while verifying");
   }finally{release.countDown();}
-  JSONObject merged=settled(api,"123","777","v1").counts();
+  var ready=settled(api,"123","777","v1");
+  ok(!ready.response(true).getBoolean("verifying"),"merged counts stop page checks");
+  JSONObject merged=ready.counts();
   ok(merged.optInt("1")==4&&merged.optInt("2")==3&&merged.optInt("3")==5&&merged.optInt("4")==9,"merge union using latest positive counts");
   ok(first.optInt("1")==7&&!first.has("4")&&calls.get()==2,"first response unchanged and exactly two requests");
  }
@@ -122,7 +127,7 @@ public final class BackendRecoveryChecks {
    ok(started.await(3,TimeUnit.SECONDS),"concurrent request started");
    ok(api.stats("123","777","v1").status().equals("HIT"),"other chapters remain available");
    release.countDown();
-   for(var read:reads)ok(read.get(5,TimeUnit.SECONDS).counts().getLong("1")==17,"concurrent result");
+   for(var read:reads)ok(read.get(5,TimeUnit.SECONDS).verifying()&&read.get().counts().getLong("1")==17,"shared responses retain verification status");
    ok(calls.get()==before+1,"concurrent devices share one fetch");
    settled(api,"123","888","v1");
    ok(calls.get()==before+2,"one confirmation across concurrent devices");
@@ -155,7 +160,7 @@ public final class BackendRecoveryChecks {
    try{
     var first=api.stats("123","777","v1");
     JSONObject out=first.counts();
-    ok(first.status().equals("VERIFYING"),"provisional response marked");
+    ok(first.verifying()&&first.status().equals("VERIFYING"),"provisional response marked");
     ok(out.optInt("2")==2&&out.optInt("3")==3,"protect both zero and omitted counts");
     ok(out.optInt("1")==4&&out.optInt("4")==9,"decreases and additions visible immediately");
     ok(started.await(4,TimeUnit.SECONDS),"confirmation runs in background");

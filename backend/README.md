@@ -28,6 +28,8 @@ Java 17 HTTP 服务，提供单人多设备同步、自有更新及字体下载�
 
 用 `docker compose logs --since 1h app | grep paragraph_stats` 查看异常。按 `key` 关联同一缓存项的记录。事件包括 `initial_merge`（首次合并补齐和保留的段落数）、`initial_retry`（首次复查失败，已安排重试）、`partial`（缺失、归零数量与最多 16 个段落编号）、`confirmed`（恢复与确认移除的数量及移除编号）、`confirmation_failed`、`whole_empty` 和 `fetch_failed`。日志不写入正文、评论、凭据或原始书籍和章节编号。
 
+v0.42 客户端在请求 `/api/v1/comments/stats` 时附加 `"include_verification": true`，响应包含 `counts` 和布尔值 `verifying`。首次读取及并发共享请求都会报告实际复查状态。客户端据此判断是否要在原页自动获取后续结果。省略该参数仍返回旧版的段落编号到数量的映射。
+
 可检查气泡接口响应头 `X-Stats-Cache`。命中为 `HIT`，成功从上游取回为 `MISS`，复用并发请求为 `SHARED`，回退旧值为 `STALE`，复查过程中复用临时结果为 `VERIFYING`。
 
 ## 接口
