@@ -24,7 +24,7 @@ def receive():
     data=files[name];digest=hashlib.sha256(data).hexdigest();assets=meta['assets']
     if not data.startswith(b'PK') or not 0<len(data)<=100*1024*1024:raise ValueError('Invalid APK')
     if len(assets)!=2 or assets[0]['name']!=name or assets[0]['size']!=len(data) or assets[0]['digest']!='sha256:'+digest:raise ValueError('APK metadata mismatch')
-    base=f'https://reader.fadeaway.ltd/releases/{version}/'
+    base=f'http://47.117.47.54:18082/releases/{version}/'
     if assets[0]['browser_download_url']!=base+name or assets[1]['name']!='SHA256SUMS.txt' or assets[1]['browser_download_url']!=base+'SHA256SUMS.txt':raise ValueError('Invalid URLs')
     if files['SHA256SUMS.txt']!=f'{digest}  {name}\n'.encode():raise ValueError('Checksum mismatch')
     with zipfile.ZipFile(io.BytesIO(data)) as apk:

@@ -4,14 +4,14 @@ import argparse,hashlib,io,json,os,re,shutil,subprocess,tarfile
 from pathlib import Path
 from datetime import datetime,timezone
 ROOT=Path(__file__).resolve().parents[1]
-ORIGIN='https://reader.fadeaway.ltd'
+ORIGIN='http://47.117.47.54:18082'
 SIGNER='3d036c2956aa9369777eb0966aa61ea6c84870a2c87860cd8e8c020ff8990bb8'
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--apk',type=Path,default=ROOT/'android-replica/touch-build/yuejie.apk')
     parser.add_argument('--key',type=Path,default=ROOT/'root-work/backend-publish-key')
-    parser.add_argument('--host',default='107.175.183.197')
+    parser.add_argument('--host',default='47.117.47.54')
     parser.add_argument('--sdk',type=Path,default=Path('C:/Android/Sdk'))
     parser.add_argument('--prepare-only',action='store_true')
     parser.add_argument('--password',action='store_true',help='Prompt for SSH password (requires paramiko); creates no persistent access key')
