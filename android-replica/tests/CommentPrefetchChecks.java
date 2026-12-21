@@ -29,7 +29,7 @@ public final class CommentPrefetchChecks extends Instrumentation {
   library.add(new Book(new JSONObject().put("book_id",BOOK).put("book_name","Offline comment fixture").put("author","Test")));directory=new JSONArray().put(new JSONObject().put("id",CHAPTER).put("title","一")).put(new JSONObject().put("id",NEXT).put("title","二"));library.directory(BOOK,directory);library.chapter(BOOK,CHAPTER,body);library.chapter(BOOK,NEXT,nextBody);library.progress(BOOK,CHAPTER,0,0,2,"一");
   CommentStore cache=new CommentStore(c);for(JSONObject value:new JSONObject[]{body,nextBody}){cache.put(ParagraphCommentApi.key("mapping",BOOK,value.getString("id"),"","",""),value);cache.put(ParagraphCommentApi.key("stats",BOOK,value.getString("id"),"v1","",""),value==body?new JSONObject():statistics);}cache.close();
   c.getSharedPreferences("page_metadata",0).edit().putString(BOOK,new JSONArray().put(new JSONObject().put("id",CHAPTER).put("word_count",body.getString("text").length())).put(new JSONObject().put("id",NEXT).put("word_count",nextBody.getString("text").length())).toString()).commit();
-  reader=(ReaderActivity)startActivitySync(new Intent(c,ReaderActivity.class).putExtra("book_id",BOOK).putExtra("book_name","Comments fixture").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));ui(()->{reader.directorySource=(b,f)->directory;reader.source=(b,ch)->library.chapter(b,ch);});ready();until(()->reader.comments.metadata!=null&&reader.comments.stats!=null,"cached mapping");comments=reader.comments;comments.worker.submit(()->{}).get(5,TimeUnit.SECONDS);comments.api.remote=this::remote;SyncEngine engine=SyncEngine.get(c);engine.schedule(0);engine.worker.submit(()->{}).get(5,TimeUnit.SECONDS);
+  reader=(ReaderActivity)startActivitySync(new Intent(c,ReaderActivity.class).putExtra("book_id",BOOK).putExtra("book_name","Comments fixture").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));ui(()->{reader.directorySource=(b,f)->directory;reader.source=(b,ch)->library.chapter(b,ch);});ready();until(()->reader.comments.metadata!=null&&reader.comments.stats!=null,"cached mapping");comments=reader.comments;comments.worker.submit(()->{}).get(5,TimeUnit.SECONDS);ui(()->comments.cancelRetry());comments.api.remote=this::remote;SyncEngine engine=SyncEngine.get(c);engine.schedule(0);engine.worker.submit(()->{}).get(5,TimeUnit.SECONDS);
  }
  void recoverBubbles()throws Exception{
   String map=ParagraphCommentApi.key("mapping",BOOK,CHAPTER,"","","");
@@ -46,6 +46,49 @@ public final class CommentPrefetchChecks extends Instrumentation {
   ui(()->comments.networkRecovered());
   until(()->statsCalls.get()>1&&comments.counts.size()==80&&reader.surface.frame.layout.commentParagraphs.size()==80,"automatic recovery after metadata and stats failures");
   ok(metadataCalls.get()==2&&statsCalls.get()==2,"network recovery and timed retry restore bubbles without reopening chapter");
+  comments.api.remote=this::remote;
+ }
+ void revisitBubbles()throws Exception{
+  String key=ParagraphCommentApi.key("stats",BOOK,CHAPTER,"v1","","");
+  CommentStore cache=comments.api.cache;
+  for(JSONObject value:new JSONObject[]{new JSONObject(),new JSONObject().put("0",0),statistics}){
+   cache.put(key,value);
+   cache.getWritableDatabase().execSQL("UPDATE cache SET updated=updated-31000 WHERE k=?",new Object[]{key});
+   ok(cache.get(key).stale==(value!=statistics),"only empty or all-zero stats expire after 30s, size "+value.length());
+  }
+  cache.put(key,statistics);
+  AtomicInteger requests=new AtomicInteger();
+  CountDownLatch release=new CountDownLatch(1);
+  comments.api.remote=(method,request)->{
+   if(method.equals("comments/stats")){
+    if(requests.incrementAndGet()==1)release.await(5,TimeUnit.SECONDS);
+    return statistics;
+   }
+   return remote(method,request);
+  };
+  ui(()->{callActivityOnPause(reader);callActivityOnResume(reader);});
+  until(()->requests.get()==1,"resume refresh despite fresh positive cache");
+  ok(comments.hasBubble(reader.surface.frame)&&!reader.busy,"cached bubble stays visible while resume request is pending");
+  release.countDown();
+  until(()->comments.statsTask.isDone(),"resume complete");
+  ui(()->{reader.commit(reader.adjacent(1));reader.commit(reader.adjacent(-1));});
+  Thread.sleep(650);
+  ok(requests.get()==1,"visible bubble needs no revisit request");
+  JSONObject empty=new JSONObject();
+  cache.put(key,empty);
+  ui(()->comments.setStats(empty));ready();
+  ui(()->reader.commit(reader.adjacent(1)));
+  int middle=reader.anchor;String middleOp=version();
+  until(()->requests.get()==2&&!reader.busy&&comments.counts.size()==80,"revisited second page refresh");
+  ok(middle>0&&reader.anchor==middle&&middleOp.equals(version()),"mid-chapter reflow keeps exact character offset and sync operation");
+  cache.put(key,empty);
+  ui(()->comments.setStats(empty));ready();
+  ui(()->{for(int i=0;i<3;i++){reader.commit(reader.adjacent(-1));reader.commit(reader.adjacent(1));}reader.commit(reader.adjacent(-1));});
+  int anchor=reader.anchor;String op=version();
+  Thread.sleep(800);
+  ok(requests.get()==2,"rapid turns respect per-chapter cooldown");
+  until(()->requests.get()==3&&!reader.busy&&comments.hasBubble(reader.surface.frame),"deferred refresh restores first page bubble");
+  ok(anchor==reader.anchor&&op.equals(version()),"revisit refresh preserves synchronized position");
   comments.api.remote=this::remote;
  }
  void lateBubbles()throws Exception{
@@ -112,5 +155,5 @@ public final class CommentPrefetchChecks extends Instrumentation {
   }finally{live.set(false);if(NetworkWork.readingRequests.get()>0)NetworkWork.readingRequests.decrementAndGet();queue.shutdownNow();api.cache.close();store.close();}
  }
  void cleanup(){try{for(CountDownLatch latch:held.values())latch.countDown();if(reader!=null)ui(()->reader.finish());if(library!=null){SQLiteDatabase db=library.getWritableDatabase();db.beginTransaction();try{for(String table:new String[]{"books","progress","directories","chapters","bookmarks","library_updates","sync_state","sync_outbox","sync_deferred"})db.delete(table,(table.equals("books")?"id":"book")+"=?",new String[]{BOOK});db.setTransactionSuccessful();}finally{db.endTransaction();}library.close();}SyncEngine.activeBook="";}catch(Exception ignored){}}
- public void onStart(){SyncEngine engine=SyncEngine.get(getTargetContext());SyncEngine.Remote original=engine.remote;engine.remote=(path,body)->{if(path.endsWith("time"))return new JSONObject().put("server_time",System.currentTimeMillis());JSONArray ack=new JSONArray();for(int i=0;i<body.getJSONArray("operations").length();i++)ack.put(body.getJSONArray("operations").getJSONObject(i).getString("id"));return new JSONObject().put("ack",ack).put("changes",new JSONArray()).put("cursor",0).put("more",false);};Throwable failure=null;try{if(!Build.MODEL.contains("sdk"))throw new AssertionError("isolated emulator only");setup();lateBubbles();recoverBubbles();int anchor=reader.anchor;String op=version();pageAhead();shortList();staleOffline();lateAndVersion();revalidate();nearby();ok(reader.anchor==anchor&&op.equals(version()),"all comment caching leaves chapter/character anchor and synchronized progress untouched");queueAndFailure();cacheLimit();}catch(Throwable e){failure=e;}finally{cleanup();engine.remote=original;}Bundle b=new Bundle();b.putString("stream",failure==null?"PASS "+checks+" comment prefetch checks":"FAIL "+android.util.Log.getStackTraceString(failure));finish(failure==null?0:1,b);}
+ public void onStart(){SyncEngine engine=SyncEngine.get(getTargetContext());SyncEngine.Remote original=engine.remote;engine.remote=(path,body)->{if(path.endsWith("time"))return new JSONObject().put("server_time",System.currentTimeMillis());JSONArray ack=new JSONArray();for(int i=0;i<body.getJSONArray("operations").length();i++)ack.put(body.getJSONArray("operations").getJSONObject(i).getString("id"));return new JSONObject().put("ack",ack).put("changes",new JSONArray()).put("cursor",0).put("more",false);};Throwable failure=null;try{if(!Build.MODEL.contains("sdk"))throw new AssertionError("isolated emulator only");setup();lateBubbles();recoverBubbles();revisitBubbles();int anchor=reader.anchor;String op=version();pageAhead();shortList();staleOffline();lateAndVersion();revalidate();nearby();ok(reader.anchor==anchor&&op.equals(version()),"all comment caching leaves chapter/character anchor and synchronized progress untouched");queueAndFailure();cacheLimit();}catch(Throwable e){failure=e;}finally{cleanup();engine.remote=original;}Bundle b=new Bundle();b.putString("stream",failure==null?"PASS "+checks+" comment prefetch checks":"FAIL "+android.util.Log.getStackTraceString(failure));finish(failure==null?0:1,b);}
 }
