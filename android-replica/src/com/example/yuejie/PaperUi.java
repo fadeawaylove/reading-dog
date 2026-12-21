@@ -39,7 +39,8 @@ final class PaperUi {
  static final java.util.Map<String,java.util.List<java.lang.ref.WeakReference<ImageView>>> WAITING=new java.util.HashMap<>();
  static final java.util.Map<String,Runnable> COVER_TASKS=new java.util.HashMap<>();
  static {COVER_IO.prestartAllCoreThreads();}
- static String coverKey(String url){int q=url.indexOf('?');return q<0?url:url.substring(0,q);}
+ // The proxy identifies the cover in ?url=. Never collapse requests to the shared /media path.
+ static String coverKey(String url){return url;}
  static Bitmap loadCover(Context context,String url,String key)throws Exception{
   File folder=new File(context.getCacheDir(),"paper-covers");folder.mkdirs();File file=new File(folder,ProtocolCrypto.hex(java.security.MessageDigest.getInstance("SHA-256").digest(ProtocolCrypto.utf(key)))+".jpg");
   if(file.isFile()){Bitmap cached=BitmapFactory.decodeFile(file.getPath());if(cached!=null){file.setLastModified(System.currentTimeMillis());return cached;}file.delete();}

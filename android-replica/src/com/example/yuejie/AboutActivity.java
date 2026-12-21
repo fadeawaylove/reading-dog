@@ -34,7 +34,7 @@ public class AboutActivity extends Activity implements AppUpdater.Listener {
         ImageView logo=new ImageView(this);logo.setImageDrawable(getApplicationInfo().loadIcon(getPackageManager()));logo.setContentDescription("阅读狗图标");brand.addView(logo,new LinearLayout.LayoutParams(d(70),d(70)));gap(brand,16);
         TextView name=PaperUi.heading(this,"阅读狗",24);name.setTextColor(INK);name.setGravity(Gravity.CENTER);brand.addView(name);gap(brand,10);TextView slogan=text(this,"把时间留给阅读",11,MUTED);slogan.setGravity(Gravity.CENTER);brand.addView(slogan);body.addView(brand);
         addRow(body,"当前版本","v"+updater.currentVersion,null);
-        syncLabel=text(this,"",12,MUTED);syncLabel.setPadding(0,d(18),0,d(12));body.addView(syncLabel);body.addView(secondary("立即同步书架与进度",()->SyncEngine.schedule(this,0)));gap(body,28);
+        syncLabel=text(this,"",12,MUTED);syncLabel.setPadding(0,d(18),0,d(12));body.addView(syncLabel);body.addView(secondary("立即同步书架、进度和书签",()->SyncEngine.schedule(this,0)));gap(body,28);
         action=primary("检查更新",()->{details=true;if(updater.state==AppUpdater.State.AVAILABLE||updater.state==AppUpdater.State.READY||updater.state==AppUpdater.State.DOWNLOADING||updater.state==AppUpdater.State.VERIFYING||updater.state==AppUpdater.State.DOWNLOAD_FAILED){changed();}else updater.check();});body.addView(action);
         TextView foot=text(this,"仅在你点击时检查新版本\n更新提示不会打断阅读",11,MUTED);foot.setGravity(Gravity.CENTER);foot.setLineSpacing(d(6),1);foot.setPadding(0,d(24),0,0);body.addView(foot);
     }

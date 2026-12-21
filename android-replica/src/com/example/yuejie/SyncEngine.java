@@ -27,12 +27,13 @@ final class SyncEngine {
   void run(){
     synchronized(this){running=true;rerun=false;}
     status="正在同步…";notifyChanged();
-    try{
-      LocalLibrary library=new LocalLibrary(context);SQLiteDatabase db=library.getWritableDatabase();
+    try(LocalLibrary library=new LocalLibrary(context)){
+      SQLiteDatabase db=library.getWritableDatabase();
       long start=System.currentTimeMillis(),elapsedStart=SystemClock.elapsedRealtime();JSONObject time=remote.request("/api/v1/time",null);long wallMid=start+(System.currentTimeMillis()-start)/2,elapsedMid=elapsedStart+(SystemClock.elapsedRealtime()-elapsedStart)/2;long offset=time.getLong("server_time")-wallMid;
       calibrate(context,db,time.getLong("server_time"),wallMid,elapsedMid);
       android.content.SharedPreferences clock=context.getSharedPreferences("sync_clock",0);
       LibrarySync.seed(context,db,offset);
+      LibrarySync.reconcile(context,db,offset);
       for(int round=0;round<100;round++){
         JSONArray operations=LibrarySync.pending(db);JSONObject request=new JSONObject().put("cursor",Long.parseLong(LibrarySync.meta(db,"cursor","0"))).put("operations",operations);
         JSONObject reply=remote.request("/api/v1/sync",request);LibrarySync.merge(db,reply);

@@ -30,6 +30,45 @@ final class LibrarySync {
   }
   static JSONObject shelf(Book b,boolean present,long added){try{JSONObject v=new JSONObject().put("present",present);if(present)v.put("book",b.raw).put("added",added);return v;}catch(JSONException e){throw new IllegalStateException(e);}}
   static JSONObject position(String chapter,int offset,int index,int total,String title){try{return new JSONObject().put("chapter",chapter).put("offset",offset).put("index",index).put("total",total).put("title",title==null?"":title);}catch(JSONException e){throw new IllegalStateException(e);}}
+  static String markKey(String book,String chapter,int offset){return book+":"+chapter+":"+offset;}
+  static JSONObject mark(String book,String chapter,int offset,String title,boolean present)throws JSONException{
+    return new JSONObject().put("book",book).put("chapter",chapter).put("offset",offset)
+        .put("title",title==null?"":title).put("present",present);
+  }
+  static void applyMark(SQLiteDatabase db,JSONObject mark,long at)throws JSONException{
+    String book=mark.getString("book"),chapter=mark.getString("chapter");
+    int offset=mark.getInt("offset");
+    if(mark.getBoolean("present")){
+      db.execSQL("INSERT OR REPLACE INTO bookmarks(book,chapter,offset,title,created) VALUES(?,?,?,?,?)",
+          new Object[]{book,chapter,offset,mark.optString("title"),at});
+    }else db.delete("bookmarks","book=? AND chapter=? AND offset=?",new String[]{book,chapter,Integer.toString(offset)});
+  }
+
+  // A cursor/acknowledgment belongs to one backend. Replay the original operation IDs and
+  // timestamps once, including removals. Never turn a local snapshot into a fresh edit.
+  static void reconcile(Context c,SQLiteDatabase db,long correction)throws JSONException{
+    if(BackendClient.ORIGIN.equals(meta(db,"sync_origin","")))return;
+    db.beginTransaction();
+    try{
+      db.execSQL("INSERT OR IGNORE INTO sync_outbox(id,kind,book,value,at) "+
+          "SELECT op,kind,book,value,at FROM sync_state WHERE kind IN ('shelf','progress')");
+      // Pre-bookmark clients may have consumed these changes without applying them.
+      db.execSQL("DELETE FROM sync_state WHERE kind='bookmark' AND op NOT IN (SELECT id FROM sync_outbox)");
+      try(Cursor rows=db.rawQuery("SELECT book,chapter,offset,title,created FROM bookmarks",null)){
+        while(rows.moveToNext()){
+          String book=rows.getString(0),chapter=rows.getString(1);
+          int offset=rows.getInt(2);
+          String key=markKey(book,chapter,offset);
+          if(android.database.DatabaseUtils.longForQuery(db,"SELECT count(*) FROM sync_state WHERE kind='bookmark' AND book=?",new String[]{key})==0)
+            record(c,db,"bookmark",key,mark(book,chapter,offset,rows.getString(3),true),
+                Math.min(SyncClock.now(c,db),Math.max(0,rows.getLong(4)+correction)),false);
+        }
+      }
+      putMeta(db,"cursor","0");
+      putMeta(db,"sync_origin",BackendClient.ORIGIN);
+      db.setTransactionSuccessful();
+    }finally{db.endTransaction();}
+  }
   static void seed(Context c,SQLiteDatabase db,long correction){
     if(meta(db,"seeded","0").equals("1"))return;
     db.beginTransaction();try{
@@ -50,6 +89,8 @@ final class LibrarySync {
         if(kind.equals("shelf")){
           if(!value.getBoolean("present")){db.delete("books","id=?",new String[]{book});}
           else{ContentValues b=new ContentValues();b.put("id",book);b.put("json",value.getJSONObject("book").toString());b.put("added",value.optLong("added",at));try(Cursor c=db.rawQuery("SELECT at FROM sync_state WHERE kind='progress' AND book=?",new String[]{book})){b.put("last_read",c.moveToFirst()?c.getLong(0):0);}db.insertWithOnConflict("books",null,b,SQLiteDatabase.CONFLICT_REPLACE);}
+        }else if(kind.equals("bookmark")){
+          applyMark(db,value,at);
         }else if(kind.equals("progress")){
           if(book.equals(SyncEngine.activeBook)){ContentValues v=new ContentValues();v.put("book",book);v.put("value",value.toString());v.put("at",at);db.insertWithOnConflict("sync_deferred",null,v,SQLiteDatabase.CONFLICT_REPLACE);}
           else{applyPosition(db,book,value,at);db.delete("sync_deferred","book=?",new String[]{book});}

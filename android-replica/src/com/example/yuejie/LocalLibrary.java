@@ -59,6 +59,18 @@ final class LocalLibrary extends SQLiteOpenHelper {
     }finally{db.endTransaction();}
   }
   boolean bookmark(String book,String chapter,int offset){try(Cursor c=getReadableDatabase().rawQuery("SELECT 1 FROM bookmarks WHERE book=? AND chapter=? AND offset=?",new String[]{book,chapter,Integer.toString(offset)})){return c.moveToFirst();}}
-  void toggleBookmark(String book,String chapter,int offset,String title){if(bookmark(book,chapter,offset)){getWritableDatabase().delete("bookmarks","book=? AND chapter=? AND offset=?",new String[]{book,chapter,Integer.toString(offset)});return;}ContentValues v=new ContentValues();v.put("book",book);v.put("chapter",chapter);v.put("offset",offset);v.put("title",title);v.put("created",System.currentTimeMillis());getWritableDatabase().insertOrThrow("bookmarks",null,v);}
+  synchronized void toggleBookmark(String book,String chapter,int offset,String title){
+    SQLiteDatabase db=getWritableDatabase();
+    db.beginTransaction();
+    try{
+      boolean present=!bookmark(book,chapter,offset);
+      long at=SyncClock.now(context,db);
+      JSONObject mark=LibrarySync.mark(book,chapter,offset,title,present);
+      LibrarySync.applyMark(db,mark,at);
+      LibrarySync.record(context,db,"bookmark",LibrarySync.markKey(book,chapter,offset),mark,at);
+      db.setTransactionSuccessful();
+    }catch(JSONException e){throw new IllegalStateException(e);}
+    finally{db.endTransaction();}
+  }
   List<JSONObject> bookmarks(String book){List<JSONObject> out=new ArrayList<>();try(Cursor c=getReadableDatabase().rawQuery("SELECT chapter,offset,title FROM bookmarks WHERE book=? ORDER BY created DESC",new String[]{book})){while(c.moveToNext())try{out.add(new JSONObject().put("chapter",c.getString(0)).put("offset",c.getInt(1)).put("title",c.getString(2)));}catch(JSONException ignored){}}return out;}
 }

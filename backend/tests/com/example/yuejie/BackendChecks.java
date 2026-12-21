@@ -18,8 +18,21 @@ public final class BackendChecks {
    r=exchange(s,2,op("progress","123",now+2000,position("400",0)));ok(r.getJSONArray("changes").getJSONObject(0).getJSONObject("value").getString("chapter").equals("400"),"intentional reread wins");
    JSONObject remove=op("shelf","123",now+3000,new JSONObject().put("present",false));r=exchange(s,0,remove,shelf);ok(!r.getJSONArray("changes").getJSONObject(1).getJSONObject("value").getBoolean("present"),"tombstone prevents resurrection");
    r=exchange(s,99999);ok(r.getJSONArray("changes").length()==2,"cursor reset after backup restore");
-   long before=r.getLong("cursor");boolean rejected=false;try{exchange(s,0,op("shelf","124",now,new JSONObject().put("present",false)),op("progress","125",now,position("4",-1)));}catch(IllegalArgumentException e){rejected=true;}ok(rejected&&exchange(s,0).getLong("cursor")==before,"invalid batch rolls back including earlier operations");
+   long before=r.getLong("cursor");boolean rejected=false;try{exchange(s,0,op("shelf","124",now,new JSONObject().put("present",false)),op("progress","125",now,position("4",Integer.MAX_VALUE)));}catch(IllegalArgumentException e){rejected=true;}ok(rejected&&exchange(s,0).getLong("cursor")==before,"invalid batch rolls back including earlier operations");
    JSONObject tieA=op("progress","123",now+4000,position("401",10)),tieB=op("progress","123",now+4000,position("402",10));r=exchange(s,0,tieA,tieB);String expected=tieA.getString("id").compareTo(tieB.getString("id"))>0?"401":"402";JSONObject last=r.getJSONArray("changes").getJSONObject(1);ok(last.getJSONObject("value").getString("chapter").equals(expected),"deterministic equal-time conflict");
+   JSONObject mark=new JSONObject().put("book","123").put("chapter","456").put("offset",7).put("present",true);
+   JSONObject add=op("bookmark","123:456:7",now,mark);
+   JSONObject second=op("bookmark","123:456:9",now,new JSONObject(mark.toString()).put("offset",9));
+   long marks=exchange(s,0,add,second).getLong("cursor");
+   JSONObject deleted=op("bookmark","123:456:7",now+1,new JSONObject(mark.toString()).put("present",false));
+   r=exchange(s,marks,deleted,add);
+   ok(r.getJSONArray("changes").length()==1&&!r.getJSONArray("changes").getJSONObject(0).getJSONObject("value").getBoolean("present"),"only selected bookmark removed");
+   ok(exchange(s,0).getJSONArray("changes").length()==4,"independent bookmarks retained");
+   rejected=false;
+   try{exchange(s,0,op("bookmark","123:456:8",now,mark));}catch(IllegalArgumentException e){rejected=true;}
+   ok(rejected,"bookmark key must match position");
+   r=exchange(s,0,op("progress","123",now+5000,position("401",-1)),op("bookmark","123:456:-2",now,new JSONObject(mark.toString()).put("offset",-2)));
+   ok(r.getJSONArray("ack").length()==2,"title and body page anchors never block a sync batch");
    s.backup(folder.resolve("backup.db"));
   }
   try(SyncStore s=new SyncStore(path);SyncStore restored=new SyncStore(folder.resolve("backup.db"))){ok(exchange(s,0).toString().replaceAll("\"server_time\":[0-9]+","").equals(exchange(restored,0).toString().replaceAll("\"server_time\":[0-9]+","")),"restart and consistent backup preserve data");}

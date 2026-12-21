@@ -34,7 +34,7 @@ public final class SyncChecks extends Instrumentation {
   JSONObject raw=new JSONObject().put("book_id","123").put("book_name","Fixture").put("author","Test");old.execSQL("INSERT INTO books VALUES(?,?,?,?)",new Object[]{"123",raw.toString(),100,200});old.execSQL("INSERT INTO progress VALUES('123','456',42,1,10,'chapter',200)");old.setVersion(2);old.close();
   ca.getSharedPreferences("reading_dog",0).edit().putBoolean("sqlite_migrated",true).commit();
   LocalLibrary a=new LocalLibrary(ca),b=new LocalLibrary(cb);SQLiteDatabase da=a.getWritableDatabase(),db=b.getWritableDatabase();
-  ok(da.getVersion()==4&&a.contains("123")&&a.progress("123").getInt("offset")==42,"v2 upgrade preserves shelf and character offset");
+  ok(da.getVersion()==5&&a.contains("123")&&a.progress("123").getInt("offset")==42,"v2 upgrade preserves shelf and character offset");
   LibrarySync.seed(ca,da,0);JSONArray pending=LibrarySync.pending(da);ok(pending.length()==2,"existing data becomes durable initial outbox");LibrarySync.seed(ca,da,0);ok(LibrarySync.pending(da).length()==2,"initial migration is idempotent");
   a.close();a=new LocalLibrary(ca);da=a.getWritableDatabase();ok(LibrarySync.pending(da).length()==2,"offline queue survives helper/process database reopen");
   JSONObject shelf=pending.getJSONObject(0).getString("kind").equals("shelf")?pending.getJSONObject(0):pending.getJSONObject(1);JSONObject position=pending.getJSONObject(0).getString("kind").equals("progress")?pending.getJSONObject(0):pending.getJSONObject(1);
@@ -50,9 +50,50 @@ public final class SyncChecks extends Instrumentation {
   SyncEngine.activeBook="";LibrarySync.acceptDeferred(db,"123");ok(b.progress("123").getInt("offset")==7,"remote earlier chapter/offset is accepted explicitly");
   b.progress("123","456",8,1,10,"reread");ok(LibrarySync.pending(db).length()==1,"read after remote future timestamp advances entity clock");
   LibrarySync.seed(cb,db,0);ok(LibrarySync.pending(db).length()==1,"initial seeding never replaces already synchronized state");
+  String media=BackendClient.ORIGIN+"/api/v1/media?url=";
+  ok(!PaperUi.coverKey(media+"a").equals(PaperUi.coverKey(media+"b")),"cover cache separates proxy sources");
+  LibrarySync.merge(da,reply(999,ids(LibrarySync.pending(da))));
+  da.execSQL("INSERT INTO bookmarks VALUES('123','456',12,'before',100)");
+  LibrarySync.reconcile(ca,da,0);
+  JSONArray replay=LibrarySync.pending(da);
+  ok(replay.length()==3&&LibrarySync.meta(da,"cursor","").equals("0"),"new backend replays acknowledged state and local bookmark");
+  LibrarySync.merge(da,reply(10,ids(replay)));LibrarySync.reconcile(ca,da,0);
+  ok(LibrarySync.pending(da).length()==0,"backend migration runs only once");
+  LibrarySync.reconcile(cb,db,0);
+  LibrarySync.merge(db,reply(11,ids(LibrarySync.pending(db))));
+  for(int i=0;i<replay.length();i++)LibrarySync.merge(db,reply(12,new JSONArray(),replay.getJSONObject(i)));
+  ok(b.bookmark("123","456",12),"existing bookmark restored on second device");
+  b.toggleBookmark("123","456",12,"before");b.toggleBookmark("123","456",20,"another");
+  JSONArray edits=LibrarySync.pending(db);
+  for(int i=0;i<edits.length();i++)LibrarySync.merge(da,reply(13,new JSONArray(),edits.getJSONObject(i)));
+  ok(!a.bookmark("123","456",12)&&a.bookmark("123","456",20),"two independent bookmark edits sync back");
+  if("true".equals(options.getString("liveShelf"))){
+    Isolated fresh=new Isolated(target,unique+"live");
+    SyncEngine engine=new SyncEngine(fresh);
+    engine.remote=(path,body)->{
+      if(body!=null&&body.getJSONArray("operations").length()!=0)throw new AssertionError("read-only live check");
+      return BackendClient.request(target,path,body);
+    };
+    engine.run();engine.worker.shutdownNow();
+    try(LocalLibrary restored=new LocalLibrary(fresh)){
+      List<Book> books=restored.books(true);
+      long positions=DatabaseUtils.longForQuery(restored.getReadableDatabase(),"SELECT COUNT(*) FROM progress",null);
+      ok(engine.lastSuccess>0&&books.size()>=Integer.parseInt(options.getString("minBooks","1"))&&positions>=Integer.parseInt(options.getString("minProgress","1")),"fresh installation restored books="+books.size()+" positions="+positions);
+      Set<String> keys=new HashSet<>();
+      List<android.graphics.Bitmap> covers=new ArrayList<>();
+      for(Book book:books){
+        String key=PaperUi.coverKey(book.cover);keys.add(key);
+        android.graphics.Bitmap cover=PaperUi.loadCover(target,book.cover,key);
+        boolean duplicate=false;
+        for(android.graphics.Bitmap previous:covers)if(cover.sameAs(previous))duplicate=true;
+        if(!duplicate)covers.add(cover);
+      }
+      ok(keys.size()==books.size()&&covers.size()==books.size(),"different live covers="+covers.size());
+    }
+  }
   final String html="一 &amp; 二<br>😀<b>三</b>";ok(android.text.Html.fromHtml(html,android.text.Html.FROM_HTML_MODE_LEGACY).toString().trim().equals("一 & 二\n😀三"),"backend HTML fixture matches Android text and UTF-16 offset behavior");
   try(InputStream input=getContext().getAssets().open("text-parity.json")){JSONArray fixtures=new JSONArray(new String(ProtocolCrypto.read(input),"UTF-8"));for(int i=0;i<fixtures.length();i++){JSONObject f=fixtures.getJSONObject(i);if(!android.text.Html.fromHtml(f.getString("html"),android.text.Html.FROM_HTML_MODE_LEGACY).toString().trim().equals(f.getString("decoded")))throw new AssertionError("Native text parity paragraph "+i);}ok(fixtures.length()>0,"all "+fixtures.length()+" native paragraphs preserve exact Android text and offsets");}
-  String actual=BackendClient.request(target,"/api/v1/time",null).toString();ok(new JSONObject(actual).getLong("server_time")>0,"Android HTTPS token authentication succeeds");
+  String actual=BackendClient.request(target,"/api/v1/time",null).toString();ok(new JSONObject(actual).getLong("server_time")>0,"Android backend token authentication succeeds");
   if(!"true".equals(options.getString("skipRelease"))){AppUpdater updater=new AppUpdater(target);UpdateRelease release=updater.readRelease(updater.generation);ok(release.url.startsWith(BackendClient.ORIGIN+"/releases/"),"update metadata comes only from backend");}
   boolean rejected=false;try{UpdateRelease.requireAssetUrl("https://github.com/fadeawaylove/reading-dog/releases/download/v0.24/a.apk");}catch(Exception e){rejected=true;}ok(rejected,"legacy GitHub update URL rejected");
   a.close();b.close();Bundle done=new Bundle();done.putString("stream","PASS "+count+" Android synchronization checks\n");finish(0,done);

@@ -26,7 +26,8 @@ final class SyncStore implements AutoCloseable {
       if(cursor>rev)cursor=0; // A restored server backup requires a complete state pull.
       for(int i=0;i<ops.length();i++){
         JSONObject o=ops.getJSONObject(i);String id=o.getString("id"),kind=o.getString("kind"),book=o.getString("book");
-        if(!id.matches("[a-zA-Z0-9-]{16,80}")||!kind.matches("shelf|progress"))throw new IllegalArgumentException("同步操作无效");NovelApi.id(book);
+        if(!id.matches("[a-zA-Z0-9-]{16,80}")||!kind.matches("shelf|progress|bookmark"))throw new IllegalArgumentException("同步操作无效");
+        if(!kind.equals("bookmark"))NovelApi.id(book);
         long at=o.getLong("at");if(at<0||at>now+300000)throw new IllegalArgumentException("设备时间异常，请重新同步");
         JSONObject value=o.getJSONObject("value");validate(kind,book,value);
         boolean fresh;try(PreparedStatement p=db.prepareStatement("INSERT OR IGNORE INTO seen VALUES(?)")){p.setString(1,id);fresh=p.executeUpdate()>0;}
@@ -45,10 +46,17 @@ final class SyncStore implements AutoCloseable {
       db.commit();return new JSONObject().put("ack",ack).put("changes",changes).put("cursor",next).put("more",next<rev).put("server_time",now);
     }catch(Exception e){db.rollback();throw e;}finally{db.setAutoCommit(true);}
   }
+  // ReaderPaginator reserves -1 for the first body page and -2-n for a title line.
+  static boolean validAnchor(int offset){return offset>=-65538&&offset<Integer.MAX_VALUE;}
   static void validate(String kind,String book,JSONObject v){
     if(v.toString().length()>65536)throw new IllegalArgumentException("同步数据过大");
-    if(kind.equals("shelf")){boolean present=v.getBoolean("present");if(present){JSONObject b=v.getJSONObject("book");if(!book.equals(b.getString("book_id"))||b.optString("book_name",b.optString("title")).isBlank())throw new IllegalArgumentException("书籍信息无效");}}
-    else{NovelApi.id(v.getString("chapter"));if(v.getInt("offset")<0||v.getInt("index")<0||v.getInt("total")<1)throw new IllegalArgumentException("阅读位置无效");}
+    if(kind.equals("bookmark")){
+      String owner=v.getString("book"),chapter=v.getString("chapter");
+      int offset=v.getInt("offset");
+      NovelApi.id(owner);NovelApi.id(chapter);v.getBoolean("present");
+      if(!validAnchor(offset)||!book.equals(owner+":"+chapter+":"+offset))throw new IllegalArgumentException("书签位置无效");
+    }else if(kind.equals("shelf")){boolean present=v.getBoolean("present");if(present){JSONObject b=v.getJSONObject("book");if(!book.equals(b.getString("book_id"))||b.optString("book_name",b.optString("title")).isBlank())throw new IllegalArgumentException("书籍信息无效");}}
+    else{NovelApi.id(v.getString("chapter"));if(!validAnchor(v.getInt("offset"))||v.getInt("index")<0||v.getInt("total")<1)throw new IllegalArgumentException("阅读位置无效");}
   }
   synchronized void backup(Path target)throws Exception{try(Statement s=db.createStatement()){s.execute("VACUUM INTO '"+target.toString().replace("'","''")+"'");}}
   public void close()throws SQLException{db.close();}
