@@ -34,7 +34,7 @@ public final class EinkStableChecks extends Instrumentation {
   create(true,false);ok(surface.activeMode==PageTurnMode.NONE,"automatic eink policy overrides animation without rewriting saved mode");
   ReaderPageView old=surface.pages[1];long gen=old.generation;int draws=surface.sceneDraws;
   ui(()->{host.battery=42;host.progress="2/200";host.counts.put(0,99L);surface.invalidate();surface.invalidate();surface.warmNow();});settle();
-  ok(old.generation==gen&&old.battery==80&&old.counts.get(0)==5L,"idle metadata and comment arrivals leave current snapshot untouched");
+  ok(old.generation==gen+1&&old.battery==80&&old.counts.get(0)==99L,"live bubbles update once without refreshing stable footer");gen=old.generation;
   ok(surface.sceneDraws==draws,"idle metadata and neighbor preparation produce no scene draw");
   ui(()->{long now=SystemClock.uptimeMillis();MotionEvent down=MotionEvent.obtain(now,now,MotionEvent.ACTION_DOWN,surface.getWidth()*.9f,surface.getHeight()*.55f,0);surface.onTouchEvent(down);down.recycle();});settle();
   ok(old.generation==gen,"touch down does not redraw old page for pending metadata");

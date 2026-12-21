@@ -48,47 +48,48 @@ public final class CommentPrefetchChecks extends Instrumentation {
   ok(metadataCalls.get()==2&&statsCalls.get()==2,"network recovery and timed retry restore bubbles without reopening chapter");
   comments.api.remote=this::remote;
  }
- void revisitBubbles()throws Exception{
+ void everyPage()throws Exception{
   String key=ParagraphCommentApi.key("stats",BOOK,CHAPTER,"v1","","");
   CommentStore cache=comments.api.cache;
-  for(JSONObject value:new JSONObject[]{new JSONObject(),new JSONObject().put("0",0),statistics}){
-   cache.put(key,value);
-   cache.getWritableDatabase().execSQL("UPDATE cache SET updated=updated-31000 WHERE k=?",new Object[]{key});
-   ok(cache.get(key).stale==(value!=statistics),"only empty or all-zero stats expire after 30s, size "+value.length());
-  }
   cache.put(key,statistics);
   AtomicInteger requests=new AtomicInteger();
   CountDownLatch release=new CountDownLatch(1);
+  boolean stable=reader.settings.einkStable;
   comments.api.remote=(method,request)->{
-   if(method.equals("comments/stats")){
-    if(requests.incrementAndGet()==1)release.await(5,TimeUnit.SECONDS);
-    return statistics;
-   }
-   return remote(method,request);
+   if(!method.equals("comments/stats"))return remote(method,request);
+   int n=requests.incrementAndGet();
+   if(n==1)release.await(10,TimeUnit.SECONDS);
+   if(n==10)throw new IOException("temporary offline");
+   return new JSONObject(statistics.toString()).put("0",80+n);
   };
-  ui(()->{callActivityOnPause(reader);callActivityOnResume(reader);});
+  ui(()->{reader.settings.einkStable=true;callActivityOnPause(reader);callActivityOnResume(reader);});
   until(()->requests.get()==1,"resume refresh despite fresh positive cache");
-  ok(comments.hasBubble(reader.surface.frame)&&!reader.busy,"cached bubble stays visible while resume request is pending");
+  ok(Long.valueOf(80).equals(reader.surface.pages[1].counts.get(0))&&!reader.busy,"cached bubble stays visible while resume request is pending");
+  ui(()->{for(int i=0;i<3;i++){reader.commit(reader.adjacent(1));reader.commit(reader.adjacent(-1));}});
+  ok(reader.surface.frame.pageIndex==0&&!reader.busy&&requests.get()==1,"six rapid turns complete while the backend is blocked");
   release.countDown();
-  until(()->comments.statsTask.isDone(),"resume complete");
-  ui(()->{reader.commit(reader.adjacent(1));reader.commit(reader.adjacent(-1));});
-  Thread.sleep(650);
-  ok(requests.get()==1,"visible bubble needs no revisit request");
+  until(()->Long.valueOf(87).equals(reader.surface.pages[1].counts.get(0)),"latest count rendered in stable mode");
+  ok(requests.get()==7,"resume and every forward and return turn request counts despite visible bubbles");
+  JSONObject partial=new JSONObject().put("0",87);
+  cache.put(key,partial);
+  ui(()->comments.setStats(partial));ready();
+  ui(()->reader.commit(reader.adjacent(1)));
+  int middle=reader.anchor;String middleOp=version();
+  until(()->requests.get()==8&&!reader.busy&&comments.counts.size()==80,"partial counts restored");
+  ok(middle>0&&reader.anchor==middle&&middleOp.equals(version()),"mid-chapter reflow keeps exact character offset and sync operation");
   JSONObject empty=new JSONObject();
   cache.put(key,empty);
   ui(()->comments.setStats(empty));ready();
   ui(()->reader.commit(reader.adjacent(1)));
-  int middle=reader.anchor;String middleOp=version();
-  until(()->requests.get()==2&&!reader.busy&&comments.counts.size()==80,"revisited second page refresh");
-  ok(middle>0&&reader.anchor==middle&&middleOp.equals(version()),"mid-chapter reflow keeps exact character offset and sync operation");
-  cache.put(key,empty);
-  ui(()->comments.setStats(empty));ready();
-  ui(()->{for(int i=0;i<3;i++){reader.commit(reader.adjacent(-1));reader.commit(reader.adjacent(1));}reader.commit(reader.adjacent(-1));});
-  int anchor=reader.anchor;String op=version();
-  Thread.sleep(800);
-  ok(requests.get()==2,"rapid turns respect per-chapter cooldown");
-  until(()->requests.get()==3&&!reader.busy&&comments.hasBubble(reader.surface.frame),"deferred refresh restores first page bubble");
-  ok(anchor==reader.anchor&&op.equals(version()),"revisit refresh preserves synchronized position");
+  until(()->requests.get()==9&&!reader.busy&&comments.counts.size()==80,"empty cache refresh");
+  ok(Long.valueOf(89).equals(comments.counts.get(0)),"fresh empty cache does not suppress new counts");
+  ui(()->reader.open(reader.index,0));ready();
+  until(()->comments.pendingRetry!=null,"failed same-chapter reopen");
+  ok(requests.get()==10&&Long.valueOf(89).equals(comments.counts.get(0)),"failed page request keeps cached bubbles");
+  until(()->Long.valueOf(91).equals(comments.counts.get(0)),"retry after failed page request");
+  ui(()->{reader.settings.einkStable=stable;reader.reflow();});ready();
+  comments.worker.enqueue(CommentExecutor.NEARBY,()->true,()->{}).get(5,TimeUnit.SECONDS);
+  ok(requests.get()==11,"repagination does not cause a refresh loop");
   comments.api.remote=this::remote;
  }
  void lateBubbles()throws Exception{
@@ -155,5 +156,5 @@ public final class CommentPrefetchChecks extends Instrumentation {
   }finally{live.set(false);if(NetworkWork.readingRequests.get()>0)NetworkWork.readingRequests.decrementAndGet();queue.shutdownNow();api.cache.close();store.close();}
  }
  void cleanup(){try{for(CountDownLatch latch:held.values())latch.countDown();if(reader!=null)ui(()->reader.finish());if(library!=null){SQLiteDatabase db=library.getWritableDatabase();db.beginTransaction();try{for(String table:new String[]{"books","progress","directories","chapters","bookmarks","library_updates","sync_state","sync_outbox","sync_deferred"})db.delete(table,(table.equals("books")?"id":"book")+"=?",new String[]{BOOK});db.setTransactionSuccessful();}finally{db.endTransaction();}library.close();}SyncEngine.activeBook="";}catch(Exception ignored){}}
- public void onStart(){SyncEngine engine=SyncEngine.get(getTargetContext());SyncEngine.Remote original=engine.remote;engine.remote=(path,body)->{if(path.endsWith("time"))return new JSONObject().put("server_time",System.currentTimeMillis());JSONArray ack=new JSONArray();for(int i=0;i<body.getJSONArray("operations").length();i++)ack.put(body.getJSONArray("operations").getJSONObject(i).getString("id"));return new JSONObject().put("ack",ack).put("changes",new JSONArray()).put("cursor",0).put("more",false);};Throwable failure=null;try{if(!Build.MODEL.contains("sdk"))throw new AssertionError("isolated emulator only");setup();lateBubbles();recoverBubbles();revisitBubbles();int anchor=reader.anchor;String op=version();pageAhead();shortList();staleOffline();lateAndVersion();revalidate();nearby();ok(reader.anchor==anchor&&op.equals(version()),"all comment caching leaves chapter/character anchor and synchronized progress untouched");queueAndFailure();cacheLimit();}catch(Throwable e){failure=e;}finally{cleanup();engine.remote=original;}Bundle b=new Bundle();b.putString("stream",failure==null?"PASS "+checks+" comment prefetch checks":"FAIL "+android.util.Log.getStackTraceString(failure));finish(failure==null?0:1,b);}
+ public void onStart(){SyncEngine engine=SyncEngine.get(getTargetContext());SyncEngine.Remote original=engine.remote;engine.remote=(path,body)->{if(path.endsWith("time"))return new JSONObject().put("server_time",System.currentTimeMillis());JSONArray ack=new JSONArray();for(int i=0;i<body.getJSONArray("operations").length();i++)ack.put(body.getJSONArray("operations").getJSONObject(i).getString("id"));return new JSONObject().put("ack",ack).put("changes",new JSONArray()).put("cursor",0).put("more",false);};Throwable failure=null;try{if(!Build.MODEL.contains("sdk"))throw new AssertionError("isolated emulator only");setup();lateBubbles();recoverBubbles();everyPage();int anchor=reader.anchor;String op=version();pageAhead();shortList();staleOffline();lateAndVersion();revalidate();nearby();ok(reader.anchor==anchor&&op.equals(version()),"all comment caching leaves chapter/character anchor and synchronized progress untouched");queueAndFailure();cacheLimit();}catch(Throwable e){failure=e;}finally{cleanup();engine.remote=original;}Bundle b=new Bundle();b.putString("stream",failure==null?"PASS "+checks+" comment prefetch checks":"FAIL "+android.util.Log.getStackTraceString(failure));finish(failure==null?0:1,b);}
 }

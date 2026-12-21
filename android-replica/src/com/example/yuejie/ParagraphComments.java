@@ -59,50 +59,30 @@ final class ParagraphComments {
   if(previous==null||!previous.equals(value.counts))a.neighborCommentsChanged(id);nearby();
  });}
  void applyCached(JSONObject data){if(!a.settings.comments||data==null||!data.optString("id").equals(chapterId))return;ParagraphSnapshot value=snapshots.get(chapterId);if(value!=null&&value.matches(data)){metadataChanged(value.metadata);setStats(value.stats);}}
- // Only committed turns count as visits. Layout changes must never start a refresh loop.
- final LinkedHashSet<String> departed=new LinkedHashSet<>();
- final Map<String,Long> nextRefresh=new HashMap<>();
- Future<?> statsTask;
- Runnable revisit;
- String pageKey(ReaderSurface.Frame frame){return frame.id+":"+frame.pageIndex;}
- void cancelRevisit(){
-  if(revisit!=null)a.handler.removeCallbacks(revisit);
-  revisit=null;
- }
- boolean hasBubble(ReaderSurface.Frame frame){
-  for(ReaderPaginator.Fragment part:frame.layout.pages.get(frame.pageIndex).fragments)
-   if(counts.containsKey(part.paragraphStart)&&frame.layout.commentBubble(part)!=null)return true;
-  return false;
- }
- void pageTurned(ReaderSurface.Frame previous,ReaderSurface.Frame frame){
-  cancelRevisit();
-  if(previous==null||!a.settings.comments||!a.foreground)return;
-  departed.add(pageKey(previous));
-  if(departed.size()>256)departed.remove(departed.iterator().next());
-  String key=pageKey(frame),id=frame.id;
-  if(!departed.contains(key)||hasBubble(frame))return;
-  int token=generation;
-  long now=android.os.SystemClock.uptimeMillis();
-  nextRefresh.values().removeIf(time->time<=now);
-  revisit=()->{
-   revisit=null;
-   ReaderSurface.Frame current=a.surface.frame;
-   if(!valid(token,id)||!a.foreground||!a.settings.comments||current==null||
-      !key.equals(pageKey(current))||hasBubble(current)||layer!=null||a.busy||
-      a.surface.dragging||a.surface.animating())return;
-   if((task!=null&&!task.isDone())||(statsTask!=null&&!statsTask.isDone()))return;
-   nextRefresh.put(id,android.os.SystemClock.uptimeMillis()+10000L);
-   if(pendingRetry!=null)resumeRetry();
-   else if(mappingStale||metadata==null)retry();
-   else loadStats(token,id,true);
-  };
-  a.handler.postDelayed(revisit,Math.max(500L,nextRefresh.getOrDefault(id,now)-now));
- }
- void attach(JSONObject data){
-  if(closed||!a.foreground||data==null)return;String id=data.optString("id");if(id.equals(attached)){nearby();return;}boolean force=attached.isEmpty();cancelRevisit();cancelRetry();statsTask=null;dismiss();attached=id;chapterId=id;metadata=null;stats=null;version="";mappingStale=false;counts.clear();error="";int token=++generation;if(task!=null)task.cancel(false);
+ // Page entries request live counts. Preparing neighbors and repagination are not entries.
+ int waitingForMapping;
+ void attach(JSONObject data){attach(data,false);}
+ void attach(JSONObject data,boolean entered){
+  if(closed||!a.foreground||data==null)return;
+  String id=data.optString("id");
+  if(id.equals(attached)){
+   if(entered&&a.settings.comments){
+    if(mappingStale){retry();return;}
+    if(waitingForMapping>0){
+     waitingForMapping++;
+     if(pendingRetry!=null)resumeRetry();
+    }else{
+     cancelRetry();
+     loadStats(generation,id);
+    }
+   }
+   nearby();return;
+  }
+  cancelRetry();dismiss();attached=id;chapterId=id;metadata=null;stats=null;version="";mappingStale=false;counts.clear();error="";int token=++generation;if(task!=null)task.cancel(false);
   if(!a.settings.comments){stopWarm();a.surface.invalidate();return;}
   ParagraphSnapshot memory=snapshots.get(id);if(memory!=null&&memory.matches(data)){metadataChanged(memory.metadata);setStats(memory.stats);}
-  loadMapping(token,id,data,true,force);
+  waitingForMapping=1;
+  loadMapping(token,id,data,true);
  }
  Runnable pendingRetry;
  int failures;
@@ -126,7 +106,7 @@ final class ParagraphComments {
   };
   a.handler.postDelayed(pendingRetry,Math.min(60000L,2000L<<Math.min(5,failures++)));
  }
- void loadMapping(int token,String id,JSONObject data,boolean initial,boolean force){
+ void loadMapping(int token,String id,JSONObject data,boolean initial){
   task=worker.submit(()->{
    if(!valid(token,id))return;
    try{
@@ -137,31 +117,31 @@ final class ParagraphComments {
     JSONObject meta=api.metadata(a.bookId,id,()->valid(token,id));
     NovelApi.MAIN.post(()->{
      if(!valid(token,id))return;
-     metadataChanged(meta);cancelRetry();error="";loadStats(token,id,force);
+     metadataChanged(meta);cancelRetry();error="";int entries=waitingForMapping;waitingForMapping=0;
+     for(int i=0;i<entries;i++)loadStats(token,id);
     });
    }catch(Exception e){
-    NovelApi.MAIN.post(()->recover(token,id,()->loadMapping(token,id,data,false,force)));
+    NovelApi.MAIN.post(()->recover(token,id,()->loadMapping(token,id,data,false)));
    }
   });
  }
  boolean valid(int token,String id){return !closed&&token==generation&&id.equals(chapterId);}
- void loadStats(int token,String id,boolean force){
-  String v=version;
-  statsTask=worker.enqueue(CommentExecutor.NEXT,()->valid(token,id),()->{
+ void loadStats(int token,String id){
+  String v=version;boolean needCache=stats==null;
+  worker.enqueue(CommentExecutor.NEXT,()->valid(token,id),()->{
    if(!valid(token,id))return;
    try{
-    CommentStore.Entry old=api.cache.get(ParagraphCommentApi.key("stats",a.bookId,id,v,"",""));
+    CommentStore.Entry old=needCache?api.cache.get(ParagraphCommentApi.key("stats",a.bookId,id,v,"","")):null;
     if(old!=null)NovelApi.MAIN.post(()->{
      if(valid(token,id)&&v.equals(version)&&stats==null)setStats(old.value);
     });
-    if(!force&&old!=null&&!old.stale)return;
     if(!valid(token,id))return;
     JSONObject result=api.stats(a.bookId,id,v);
     NovelApi.MAIN.post(()->{
      if(valid(token,id)&&v.equals(version)){cancelRetry();error="";setStats(result);}
     });
    }catch(Exception e){
-    NovelApi.MAIN.post(()->{if(v.equals(version))recover(token,id,()->loadStats(token,id,true));});
+    NovelApi.MAIN.post(()->{if(v.equals(version))recover(token,id,()->loadStats(token,id));});
    }
   });
  }
@@ -219,6 +199,6 @@ final class ParagraphComments {
  void closeImage(){if(imageLayer!=null&&layer!=null)layer.removeView(imageLayer);imageLayer=null;}
  boolean back(){if(imageLayer!=null){closeImage();return true;}if(layer!=null){dismiss();return true;}return false;}
  void dismiss(){panelGeneration++;nearbyGeneration++;nearbyWindow="";pageEpoch++;loading=false;panelPages.clear();cache().prune();closeImage();if(layer!=null)a.root.removeView(layer);layer=null;panel=null;rows=null;footer=null;status=null;emptyState=null;commentList=null;adapter=null;displayed.clear();}
- void pause(){cancelRevisit();cancelRetry();stopWarm();generation++;attached="";dismiss();if(task!=null)task.cancel(false);worker.getQueue().clear();}
+ void pause(){cancelRetry();stopWarm();generation++;attached="";dismiss();if(task!=null)task.cancel(false);worker.getQueue().clear();}
  void close(){closed=true;pause();worker.shutdownNow();unregisterNetwork();}
 }
