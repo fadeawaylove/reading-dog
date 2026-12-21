@@ -13,12 +13,44 @@ public final class BackendRecoveryChecks {
  NovelApi.Transport wire=(url,headers,body)->{
  if(url.contains("device_register")){registrations[0]++;return new JSONObject().put("install_id_str",Integer.toString(2222+registrations[0])).put("device_id_str","987654321001").toString();}
  if(url.contains("registerkey")){keys[0]++;if(registerEmpty[0]){registerEmpty[0]=false;throw new NovelApi.EmptyResponse();}return new JSONObject().put("code",0).put("data",new JSONObject().put("key",ProtocolCrypto.b64(ProtocolCrypto.cat(iv,ProtocolCrypto.aes(key,ProtocolCrypto.REGISTER_KEY,iv,false))))).toString();}
- if(url.contains("batch_full")){batches[0]++;if(alwaysEmpty[0]||url.contains("iid=1111&"))throw new NovelApi.EmptyResponse();String cid=url.substring(url.indexOf("item_ids=")+9).split("&")[0];String content=ProtocolCrypto.b64(ProtocolCrypto.cat(iv,ProtocolCrypto.aes(ProtocolCrypto.utf("<p>恢复后的正文。</p>"),key,iv,false)));return new JSONObject().put("code",0).put("data",new JSONObject().put(cid,new JSONObject().put("title","测试章节").put("content",content))).toString();}
+ if(url.contains("directory/all_items"))return new JSONObject().put("code",0).put("data",new JSONObject().put("item_data_list",
+     new JSONArray().put(new JSONObject().put("item_id","777").put("version","v1")))).toString();
+ if(url.contains("batch_full")){batches[0]++;if(alwaysEmpty[0]||url.contains("iid=1111&"))throw new NovelApi.EmptyResponse();String cid=url.substring(url.indexOf("item_ids=")+9).split("&")[0];String content=ProtocolCrypto.b64(ProtocolCrypto.cat(iv,ProtocolCrypto.aes(ProtocolCrypto.utf("<p idx='1'>恢复后的正文。</p>"),key,iv,false)));return new JSONObject().put("code",0).put("data",new JSONObject().put(cid,new JSONObject().put("title","测试章节").put("content",content))).toString();}
  throw new AssertionError("Unexpected transport path");};
  NovelApi client=new NovelApi(ctx,db,wire);JSONObject result=client.chapter("123","111");ok(result.getString("text").equals("恢复后的正文。"),"empty content recovered");ok(registrations[0]==1&&keys[0]==2&&batches[0]==2,"one initialization and one retry");ok(profiles.getString("search","").equals(savedSearch),"content refresh leaves search intact");record("content_empty_response_recovered_once",true);
  int before=registrations[0];ok(client.refreshContentProfile(original),"concurrent old profile reuses newer identity");ok(registrations[0]==before,"no duplicate initialization");
  NovelApi stale=new NovelApi(ctx,db,wire);stale.sessionKey=key;stale.keyIdentity="1111";int oldKeys=keys[0];stale.chapter("123","222");ok(keys[0]==oldKeys+1&&!stale.keyIdentity.equals("1111"),"stale client rebinds key to new identity");record("content_identity_key_binding",true);
  profiles.edit().putString("content",original.toString()).remove("content_reinitialized_at").commit();alwaysEmpty[0]=true;registrations[0]=0;keys[0]=0;batches[0]=0;try{new NovelApi(ctx,db,wire).chapter("123","333");throw new AssertionError("expected persistent empty failure");}catch(NovelApi.EmptyResponse expected){}ok(registrations[0]==1&&batches[0]==2,"persistent failure bounded to one retry");int oldBatches=batches[0];try{new NovelApi(ctx,db,wire).chapter("123","444");throw new AssertionError("expected cooldown failure");}catch(NovelApi.EmptyResponse expected){}ok(registrations[0]==1&&batches[0]==oldBatches+1,"cooldown prevents repeated initialization");record("content_recovery_bounded_and_rate_limited",true);
  alwaysEmpty[0]=false;registerEmpty[0]=true;profiles.edit().putString("content",original.toString()).remove("content_reinitialized_at").commit();registrations[0]=0;new NovelApi(ctx,db,wire).chapter("123","555");ok(registrations[0]==1,"registerkey empty recovers");record("registerkey_empty_response_recovered",true);
+ final int[] lookups={0},pages={0};
+ NovelApi.Transport intermittent=(url,headers,body)->{
+  if(url.contains("directory/all_items")&&++lookups[0]==1)throw new NovelApi.EmptyResponse();
+  if(url.contains("commentapi/comment/list")){
+   if(++pages[0]==1)throw new NovelApi.EmptyResponse();
+   return new JSONObject().put("code",0).put("data",new JSONObject().put("common_list_info",new JSONObject().put("total",0)).put("data_list",new JSONArray())).toString();
+  }
+  return wire.request(url,headers,body);
+ };
+ ParagraphCommentApi transientApi=new ParagraphCommentApi(ctx,new LocalLibrary(),intermittent);
+ transientApi.metadata("123","777");
+ ok(lookups[0]==3,"empty metadata response retried and version verified");
+ transientApi.comments("123","777","v1","1","","恢复后的正文。");
+ transientApi.comments("123","777","v1","1","","恢复后的正文。");
+ ok(pages[0]==2,"empty page retried, validated page reused");
+ LocalLibrary cold=new LocalLibrary();
+ ParagraphCommentApi comments=new ParagraphCommentApi(ctx,cold,wire);
+ int initial=batches[0];
+ JSONObject mapping=comments.metadata("123","777");
+ ok(mapping.getString("item_version").equals("v1")&&batches[0]==initial+1,"downloaded chapter metadata works without a server body");
+ cold.cache.clear();
+ comments.validateParagraph("123","777","v1","1","恢复后的正文。");
+ ok(batches[0]==initial+1,"mapping survives body eviction");
+ ParagraphCommentApi restarted=new ParagraphCommentApi(ctx,new LocalLibrary(),wire);
+ restarted.validateParagraph("123","777","v1","1","恢复后的正文。");
+ ok(batches[0]==initial+2,"cached client opens comment page after server restart");
+ for(String[] bad:new String[][]{{"v0","1","恢复后的正文。"},{"v1","2","恢复后的正文。"},{"v1","1","不同正文"}}){
+  try{restarted.validateParagraph("123","777",bad[0],bad[1],bad[2]);throw new AssertionError("incorrect paragraph accepted");}
+  catch(java.io.IOException expected){ok(expected.getMessage().contains("映射不一致"),"reject mismatched version, paragraph ID or text");}
+ }
  }
 }

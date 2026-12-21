@@ -8,4 +8,6 @@ Android 15 隔离模拟器，使用独立包名。不要使用个人设备运行
 - `upgrade` 从 v5 任务表升级，校验旧失败任务自动调度，主动暂停及空间不足任务保持暂停。
 - `transient` 模拟前 3 章同时失败、其中一章再次失败。检查按目录顺序请求、每次间隔至少 2 秒、跳过已成功章节、只重试失败章节，手动暂停后不再自动调度。运行时保持模拟器联网，章节为本地模拟。
 - `./android-replica/tests/build-offline.ps1 -Live` 仅供本地使用，产物 `build/offline-live/checks.apk` 含私有配置，禁止上传。入口为 `com.example.doglivechecks/com.example.yuejie.LiveOfflineChecks`，禁用个人同步，用正式目录、下载服务和阅读器。空白测试库传 `--es mode prepare` 进入阅读页，断网后点下载并选择全书。退出到桌面，确认任务已等待网络，回收进程后恢复网络，等待后台完成，全程不点击重试。也可直接传 `--es mode download`，检查 DogLive 日志。断开模拟器网络并强制停止，再分别传 `--es mode offline --ei index 0` 和 `--es mode offline --ei index 14`。每次清空普通缓存，断言全部章节本地可读，解码所有真实插图，并检查首章翻至次章和末章打开。
+- 段评回归用联网测试包传 `--es mode comments`。只下载《狂人日记》第 2 章，清空普通正文缓存后自动打开离线副本。确认 DogLive 输出 `PASS comment fixture reads offline copy`，翻至有段评的段落，检查气泡、点开后的评论列表和所选段落。服务端无缓存及重启后的校验见 `backend/test.ps1` 的 BackendRecoveryChecks。
+- 断网恢复测试在空白联网测试包先传 `--es mode saveForComments`，下载成功后断开网络并传 `--es mode openDownloaded`。进入正文第 2 页，恢复网络，保持页面不动，验证气泡自动出现并能打开评论列表。
 - 实测《狂人日记》15/15 章，59,997 个 UTF-16 代码单元、3 张插图。另一本 40 章的《狂人日记：鲁迅小说全集》存在后端 502（包括无正文的卷名页与不可用正文），没有验证该版本全书成功。失败内容不应标为已下载。

@@ -31,6 +31,23 @@ public final class CommentPrefetchChecks extends Instrumentation {
   c.getSharedPreferences("page_metadata",0).edit().putString(BOOK,new JSONArray().put(new JSONObject().put("id",CHAPTER).put("word_count",body.getString("text").length())).put(new JSONObject().put("id",NEXT).put("word_count",nextBody.getString("text").length())).toString()).commit();
   reader=(ReaderActivity)startActivitySync(new Intent(c,ReaderActivity.class).putExtra("book_id",BOOK).putExtra("book_name","Comments fixture").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));ui(()->{reader.directorySource=(b,f)->directory;reader.source=(b,ch)->library.chapter(b,ch);});ready();until(()->reader.comments.metadata!=null&&reader.comments.stats!=null,"cached mapping");comments=reader.comments;comments.worker.submit(()->{}).get(5,TimeUnit.SECONDS);comments.api.remote=this::remote;SyncEngine engine=SyncEngine.get(c);engine.schedule(0);engine.worker.submit(()->{}).get(5,TimeUnit.SECONDS);
  }
+ void recoverBubbles()throws Exception{
+  String map=ParagraphCommentApi.key("mapping",BOOK,CHAPTER,"","","");
+  String statsKey=ParagraphCommentApi.key("stats",BOOK,CHAPTER,"v1","","");
+  comments.api.cache.remove(map);comments.api.cache.remove(statsKey);
+  AtomicInteger metadataCalls=new AtomicInteger(),statsCalls=new AtomicInteger();
+  comments.api.remote=(method,request)->{
+   if(method.equals("comments/metadata")&&metadataCalls.incrementAndGet()==1)throw new IOException("temporary empty body");
+   if(method.equals("comments/stats")&&statsCalls.incrementAndGet()==1)throw new IOException("temporary empty stats");
+   return remote(method,request);
+  };
+  ui(()->{comments.snapshots.clear();comments.chapterCounts.clear();comments.retry();});
+  until(()->!comments.error.isEmpty(),"first mapping error");
+  ui(()->comments.networkRecovered());
+  until(()->statsCalls.get()>1&&comments.counts.size()==80&&reader.surface.frame.layout.commentParagraphs.size()==80,"automatic recovery after metadata and stats failures");
+  ok(metadataCalls.get()==2&&statsCalls.get()==2,"network recovery and timed retry restore bubbles without reopening chapter");
+  comments.api.remote=this::remote;
+ }
  void lateBubbles()throws Exception{
   boolean stable=reader.settings.einkStable;
   int anchor=reader.anchor;
@@ -95,5 +112,5 @@ public final class CommentPrefetchChecks extends Instrumentation {
   }finally{live.set(false);if(NetworkWork.readingRequests.get()>0)NetworkWork.readingRequests.decrementAndGet();queue.shutdownNow();api.cache.close();store.close();}
  }
  void cleanup(){try{for(CountDownLatch latch:held.values())latch.countDown();if(reader!=null)ui(()->reader.finish());if(library!=null){SQLiteDatabase db=library.getWritableDatabase();db.beginTransaction();try{for(String table:new String[]{"books","progress","directories","chapters","bookmarks","library_updates","sync_state","sync_outbox","sync_deferred"})db.delete(table,(table.equals("books")?"id":"book")+"=?",new String[]{BOOK});db.setTransactionSuccessful();}finally{db.endTransaction();}library.close();}SyncEngine.activeBook="";}catch(Exception ignored){}}
- public void onStart(){SyncEngine engine=SyncEngine.get(getTargetContext());SyncEngine.Remote original=engine.remote;engine.remote=(path,body)->{if(path.endsWith("time"))return new JSONObject().put("server_time",System.currentTimeMillis());JSONArray ack=new JSONArray();for(int i=0;i<body.getJSONArray("operations").length();i++)ack.put(body.getJSONArray("operations").getJSONObject(i).getString("id"));return new JSONObject().put("ack",ack).put("changes",new JSONArray()).put("cursor",0).put("more",false);};Throwable failure=null;try{if(!Build.MODEL.contains("sdk"))throw new AssertionError("isolated emulator only");setup();lateBubbles();int anchor=reader.anchor;String op=version();pageAhead();shortList();staleOffline();lateAndVersion();revalidate();nearby();ok(reader.anchor==anchor&&op.equals(version()),"all comment caching leaves chapter/character anchor and synchronized progress untouched");queueAndFailure();cacheLimit();}catch(Throwable e){failure=e;}finally{cleanup();engine.remote=original;}Bundle b=new Bundle();b.putString("stream",failure==null?"PASS "+checks+" comment prefetch checks":"FAIL "+android.util.Log.getStackTraceString(failure));finish(failure==null?0:1,b);}
+ public void onStart(){SyncEngine engine=SyncEngine.get(getTargetContext());SyncEngine.Remote original=engine.remote;engine.remote=(path,body)->{if(path.endsWith("time"))return new JSONObject().put("server_time",System.currentTimeMillis());JSONArray ack=new JSONArray();for(int i=0;i<body.getJSONArray("operations").length();i++)ack.put(body.getJSONArray("operations").getJSONObject(i).getString("id"));return new JSONObject().put("ack",ack).put("changes",new JSONArray()).put("cursor",0).put("more",false);};Throwable failure=null;try{if(!Build.MODEL.contains("sdk"))throw new AssertionError("isolated emulator only");setup();lateBubbles();recoverBubbles();int anchor=reader.anchor;String op=version();pageAhead();shortList();staleOffline();lateAndVersion();revalidate();nearby();ok(reader.anchor==anchor&&op.equals(version()),"all comment caching leaves chapter/character anchor and synchronized progress untouched");queueAndFailure();cacheLimit();}catch(Throwable e){failure=e;}finally{cleanup();engine.remote=original;}Bundle b=new Bundle();b.putString("stream",failure==null?"PASS "+checks+" comment prefetch checks":"FAIL "+android.util.Log.getStackTraceString(failure));finish(failure==null?0:1,b);}
 }

@@ -18,7 +18,24 @@ public final class LiveOfflineChecks extends Activity {
   new Thread(()->{
    try(LocalLibrary lib=new LocalLibrary(this)){
     NovelApi api=new NovelApi(this,lib);
-    if("prepare".equals(mode)){
+    if("openDownloaded".equals(mode)){
+     check(getSystemService(ConnectivityManager.class).getActiveNetwork()==null,"start disconnected");
+     String id=lib.directory(BOOK).getJSONObject(1).getString("id");
+     check(OfflineStore.read(lib.getReadableDatabase(),BOOK,id)!=null,"offline copy required");
+     startActivity(new Intent(this,ReaderActivity.class).putExtra("book_id",BOOK).putExtra("book_name",TITLE).putExtra("chapter_index",1));
+    }else if("comments".equals(mode)||"saveForComments".equals(mode)){
+     JSONArray dir=api.directory(BOOK,true);
+     String id=dir.getJSONObject(1).getString("id");
+     OfflineStore store=new OfflineStore(lib,BOOK);
+     store.schedule(TITLE,dir,1,2);
+     OfflineService.start(this,BOOK);
+     while(OfflineService.jobs.containsKey(BOOK))Thread.sleep(300);
+     check(OfflineStore.read(lib.getReadableDatabase(),BOOK,id)!=null,"chapter must be downloaded");
+     lib.getWritableDatabase().delete("chapters",null,null);
+     Log.i("DogLive","PASS comment fixture reads offline copy");
+     if("saveForComments".equals(mode)){finish();return;}
+     startActivity(new Intent(this,ReaderActivity.class).putExtra("book_id",BOOK).putExtra("book_name",TITLE).putExtra("chapter_index",1));
+    }else if("prepare".equals(mode)){
      JSONArray dir=api.directory(BOOK,true);
      check(dir.length()==15,"directory count");
      api.chapter(BOOK,dir.getJSONObject(0).getString("id"));
