@@ -26,7 +26,7 @@ final class LibrarySync {
     // The latest pending value supersedes earlier values of the same entity. Acknowledgments use ID, never entity.
     db.delete("sync_outbox","kind=? AND book=?",new String[]{kind,book});v.remove("op");v.put("id",op);if(currentEvent){v.put("event_boot",SyncClock.boot(c));v.put("event_elapsed",android.os.SystemClock.elapsedRealtime());}db.insertOrThrow("sync_outbox",null,v);
     if(kind.equals("progress"))db.delete("sync_deferred","book=?",new String[]{book});
-    if(c.getApplicationContext() instanceof ReadingDogApp)SyncEngine.schedule(c,5000);
+    if(c.getApplicationContext() instanceof ReadingDogApp)SyncEngine.schedule(c,kind.equals("progress")?5000:0);
   }
   static JSONObject shelf(Book b,boolean present,long added){try{JSONObject v=new JSONObject().put("present",present);if(present)v.put("book",b.raw).put("added",added);return v;}catch(JSONException e){throw new IllegalStateException(e);}}
   static JSONObject position(String chapter,int offset,int index,int total,String title){try{return new JSONObject().put("chapter",chapter).put("offset",offset).put("index",index).put("total",total).put("title",title==null?"":title);}catch(JSONException e){throw new IllegalStateException(e);}}
