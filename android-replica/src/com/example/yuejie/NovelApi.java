@@ -38,7 +38,13 @@ final class NovelApi {
    SearchPage p=new SearchPage();p.more=r.optBoolean("more");p.next=r.optInt("next",offset+20);p.searchId=r.optString("search_id");p.passback=r.optString("passback","0");JSONArray a=r.optJSONArray("books");for(int i=0;a!=null&&i<a.length();i++)p.books.add(new Book(a.getJSONObject(i)));return p;
  }
  Book detail(String book)throws Exception{id(book);Book b=new Book(BackendClient.get(context,"/api/v1/books/"+book));store.updateBook(b);return b;}
- JSONArray directory(String book,boolean force)throws Exception{id(book);JSONArray cached=store.directory(book);if(cached!=null&&!force)return cached;JSONArray out=BackendClient.get(context,"/api/v1/books/"+book+"/directory?force="+force).getJSONArray("items");store.directory(book,out);return out;}
+ JSONArray directory(String book,boolean force)throws Exception{id(book);JSONArray cached=store.directory(book);if(cached!=null&&!force)return cached;
+   NetworkWork.readingRequests.incrementAndGet();
+   try{
+    JSONArray out=BackendClient.get(context,"/api/v1/books/"+book+"/directory?force="+force).getJSONArray("items");
+    store.directory(book,out);return out;
+   }finally{NetworkWork.readingRequests.decrementAndGet();}
+ }
  JSONArray pageMetadata(String book,JSONArray directory)throws Exception{
    JSONObject body=new JSONObject().put("book",book).put("directory",directory);JSONArray out=BackendClient.request(context,"/api/v1/books/"+book+"/page-metadata",body).getJSONArray("items");return out;
  }
@@ -50,7 +56,10 @@ final class NovelApi {
  }
  JSONObject fetchChapter(String book,String chapter)throws Exception{
    id(book);id(chapter);
-   return chapterFetcher==null?BackendClient.get(context,"/api/v1/books/"+book+"/chapters/"+chapter):chapterFetcher.fetch(book,chapter);
+   NetworkWork.readingRequests.incrementAndGet();
+   try{
+    return chapterFetcher==null?BackendClient.get(context,"/api/v1/books/"+book+"/chapters/"+chapter):chapterFetcher.fetch(book,chapter);
+   }finally{NetworkWork.readingRequests.decrementAndGet();}
  }
  // No direct upstream request remains. These methods exist only to make old test fixtures fail loudly if reused.
  JSONObject profile(String kind)throws Exception{throw new IOException("上游身份只允许在后端使用");}

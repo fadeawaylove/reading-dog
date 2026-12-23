@@ -16,7 +16,9 @@ final class ChapterRevisions {
  final ReaderActivity reader;
  final Context context;
  final String book;
- final ExecutorService worker=Executors.newSingleThreadExecutor();
+ final ScheduledExecutorService worker=Executors.newSingleThreadScheduledExecutor();
+ long nextDownload;
+ final Set<String> failedDownloads=new HashSet<>();
  Remote remote;
  java.util.function.BooleanSupplier connected;
  volatile int generation;
@@ -62,9 +64,13 @@ final class ChapterRevisions {
      fetched=SystemClock.elapsedRealtime();
     }
     if(token!=generation)return;
-    update(library,id,manual||force,manual,token);
-    success=true;
-    if(!manual&&!force&&token==generation)scan(library,id,token);
+    try{
+     update(library,id,manual||force,manual,token,false);
+     success=true;
+    }finally{
+     // A broken current chapter must not block the rest of the book.
+     if(token==generation&&versions!=null)scan(library,id,token,success);
+    }
    }catch(Exception ignored){success=false;}
    finally{
     boolean ok=success;
@@ -76,42 +82,69 @@ final class ChapterRevisions {
    }
   });
  }
- // Persist the last observed catalogue so revisions while offline are detected too.
- // Unknown legacy copies get their first authoritative body on entry, never in bulk.
- void scan(LocalLibrary library,String current,int token)throws Exception{
+ // v0.44 catalogue observations do not certify the corresponding offline bodies.
+ // A NULL verified_version survives interruptions until we check that exact row.
+ void scan(LocalLibrary library,String current,int token,boolean currentOk)throws Exception{
   SharedPreferences prefs=context.getSharedPreferences("chapter_revisions",0);
-  JSONObject prior=new JSONObject(prefs.getString(book,"{}"));
-  JSONObject next=new JSONObject();
-  List<String> changed=new ArrayList<>();
-  int failures=0;
-  try(Cursor c=library.getReadableDatabase().rawQuery(
-      "SELECT chapter FROM offline_chapters WHERE book=? UNION SELECT chapter FROM chapters WHERE book=?",new String[]{book,book})){
+  JSONObject prior=new JSONObject(prefs.getString(book,"{}")),next=new JSONObject();
+  ArrayDeque<String> cached=new ArrayDeque<>(),downloads=new ArrayDeque<>();
+  SQLiteDatabase db=library.getReadableDatabase();
+  try(Cursor c=db.rawQuery("SELECT chapter FROM chapters WHERE book=?",new String[]{book})){
    while(c.moveToNext()){
     String id=c.getString(0),old=prior.optString(id),now=versions.optString(id);
-    if(!id.equals(current)&&!old.isEmpty()&&!old.equals(now)&&!now.isEmpty()){
-     changed.add(id);next.put(id,old);
-    }else next.put(id,now.isEmpty()?old:now);
+    boolean changed=!old.isEmpty()&&!now.isEmpty()&&!old.equals(now);
+    if(changed&&!id.equals(current))cached.add(id);
+    next.put(id,now.isEmpty()||changed&&(!id.equals(current)||!currentOk)?old:now);
    }
   }
-  try{
-   for(String id:changed){
-    if(token!=generation)break;
-    try{update(library,id,false,false,token);}
-    catch(Exception failed){
-     if(token!=generation)break;
-     if(++failures>=3||!connected.getAsBoolean())throw failed;
-     Thread.sleep(2000);
-     continue;
-    }
-    if(token!=generation)break;
-    next.put(id,versions.optString(id));
-    Thread.sleep(500);
+  // Don't let a run of unavailable chapters monopolize each periodic check.
+  ArrayDeque<String> retries=new ArrayDeque<>();
+  try(Cursor c=db.rawQuery("SELECT chapter,verified_version FROM offline_chapters WHERE book=? ORDER BY chapter",new String[]{book})){
+   while(c.moveToNext()){
+    String id=c.getString(0),now=versions.optString(id);
+    if(!current.equals(id)&&!now.isEmpty()&&!now.equals(c.getString(1)))
+     (failedDownloads.contains(id)?retries:downloads).add(id);
    }
-   if(failures>0)throw new IOException("部分章节待重试");
-  }finally{prefs.edit().putString(book,next.toString()).apply();}
+  }
+  downloads.addAll(retries);
+  if(!prior.toString().equals(next.toString()))prefs.edit().putString(book,next.toString()).apply();
+  class Batch implements Runnable {
+   int failures;
+   void schedule(long delay){
+    if(token==generation&&!worker.isShutdown())worker.schedule(this,delay,TimeUnit.MILLISECONDS);
+   }
+   public void run(){
+    if(token!=generation||!connected.getAsBoolean())return;
+    boolean offline=cached.isEmpty();
+    if(offline&&downloads.isEmpty())return;
+    if(NetworkWork.readingRequests.get()>0){schedule(300);return;}
+    if(!OfflineService.jobs.isEmpty()){schedule(2000);return;}
+    long delay=nextDownload-SystemClock.elapsedRealtime();
+    if(offline&&delay>0){schedule(delay);return;}
+    String id=(offline?downloads:cached).remove();
+    try(LocalLibrary local=new LocalLibrary(context)){
+     update(local,id,false,false,token,offline);
+     if(token!=generation)return;
+     if(offline)failedDownloads.remove(id);
+     else{
+      next.put(id,versions.optString(id));
+      prefs.edit().putString(book,next.toString()).apply();
+     }
+     failures=0;
+    }catch(Exception failed){
+     // Keep its old version for the next pass and let other chapters proceed.
+     if(offline)failedDownloads.add(id);
+     failures++;
+    }
+    if(cached.isEmpty()&&downloads.isEmpty())return;
+    schedule(failures>=3?30000:failures>0?2000:cached.isEmpty()?0:500);
+   }
+  }
+  if(!cached.isEmpty()||!downloads.isEmpty())new Batch().schedule(cached.isEmpty()?1000:0);
  }
- void update(LocalLibrary library,String id,boolean force,boolean manual,int token)throws Exception{
-  JSONObject old=library.chapter(book,id);
+ void update(LocalLibrary library,String id,boolean force,boolean manual,int token,boolean offlineOnly)throws Exception{
+  SQLiteDatabase db=library.getWritableDatabase();
+  JSONObject old=offlineOnly?OfflineStore.read(db,book,id):library.chapter(book,id);
   if(old==null){if(manual)throw new IOException("本地章节已移除");return;}
   String expected=versions==null?"":versions.optString(id);
   JSONObject body=old;
@@ -123,19 +156,33 @@ final class ChapterRevisions {
         &&old.optString("text").equals(cached.value.optString("text"))){
      body=new JSONObject(old.toString()).put("item_version",expected);
     }else{
-     body=remote.load("/api/v1/chapters/revision",new JSONObject().put("book",book).put("chapter",id).put("manual",force));
+     try{
+      body=remote.load("/api/v1/chapters/revision",new JSONObject().put("book",book).put("chapter",id).put("manual",force));
+     }finally{if(offlineOnly)nextDownload=SystemClock.elapsedRealtime()+2000;}
     }
     if(!OfflineService.valid(body,id)||body.optString("item_version").isEmpty())throw new IOException("章节校验失败");
     if(token!=generation)return;
     if(!replace(library,book,id,old,body))throw new IOException("本地章节已变化");
     if(versions!=null)versions.put(id,body.getString("item_version"));
-    if(body.optBoolean("paragraph_mapping"))comments.put(key,body);
-    else comments.remove(key);
+    if(!offlineOnly||cached!=null){
+     if(body.optBoolean("paragraph_mapping"))comments.put(key,body);
+     else comments.remove(key);
+    }
    }
+  }else{
+   // Already stamped by v0.44. Backfill the index without fetching or rewriting the body.
+   db.execSQL("UPDATE offline_chapters SET verified_version=? WHERE book=? AND chapter=? AND verified_version IS NULL AND json=?",
+     new Object[]{expected,book,id,old.toString()});
+   if(offlineOnly)return;
   }
   JSONObject fresh=body;
   reader.handler.post(()->{
    if(reader.destroyed)return;
+   if(offlineOnly){
+    boolean loaded=false;
+    for(JSONObject chapter:reader.chapters.values())if(chapter!=null&&id.equals(chapter.optString("id"))){loaded=true;break;}
+    if(!loaded)return;
+   }
    if(force&&token==generation&&reader.chapter!=null&&id.equals(reader.chapter.optString("id"))
        &&reader.chapter.optString("text").equals(fresh.optString("text"))&&reader.comments.layer==null)reader.comments.retry();
    waiting.put(id,fresh);
@@ -163,7 +210,7 @@ final class ChapterRevisions {
      int mapped=translate(old.optString("text"),body.optString("text"),displayOffset(old,at));
      if(mapped!=at)body.put("anchor_from",at).put("anchor_to",mapped);
     }
-    if(offline)db.execSQL("UPDATE offline_chapters SET json=? WHERE book=? AND chapter=?",new Object[]{body.toString(),book,id});
+    if(offline)db.execSQL("UPDATE offline_chapters SET json=?,verified_version=? WHERE book=? AND chapter=?",new Object[]{body.toString(),body.getString("item_version"),book,id});
     else library.chapter(book,id,body);
     db.setTransactionSuccessful();
     return true;

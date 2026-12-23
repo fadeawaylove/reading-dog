@@ -67,7 +67,7 @@ public final class SyncRegressionChecks extends Instrumentation {
  }finally{l.close();}}
  void upgrade()throws Exception{Context c=new SyncChecks.Isolated(getTargetContext(),"upgrade-"+System.nanoTime());LocalLibrary l=new LocalLibrary(c);SQLiteDatabase db=l.getWritableDatabase();long server=System.currentTimeMillis();
   db.execSQL("DROP TABLE offline_tasks");db.execSQL("DROP TABLE offline_chapters");db.execSQL("DROP TABLE sync_outbox");db.execSQL("CREATE TABLE sync_outbox(id TEXT PRIMARY KEY,kind TEXT,book TEXT,value TEXT NOT NULL,at INTEGER NOT NULL)");db.execSQL("INSERT INTO sync_outbox VALUES(?,?,?,?,?)",new Object[]{UUID.randomUUID().toString(),"progress","123",LibrarySync.position("456",17,0,2,"legacy").toString(),server+3600000});db.setVersion(3);l.close();
-  l=new LocalLibrary(c);db=l.getWritableDatabase();try{check(db.getVersion()==6&&LibrarySync.pending(db).length()==1,"v0.24 schema migration preserves unsent operations");LibrarySync.putMeta(db,"clock_initialized","1");SyncEngine.calibrate(c,db,server,server+3600000,SystemClock.elapsedRealtime());check(LibrarySync.pending(db).getJSONObject(0).getLong("at")<=server+1000,"migrated v0.24 future operation can upload after calibration");}finally{l.close();}}
+  l=new LocalLibrary(c);db=l.getWritableDatabase();try{check(db.getVersion()==7&&LibrarySync.pending(db).length()==1,"v0.24 schema migration preserves unsent operations");LibrarySync.putMeta(db,"clock_initialized","1");SyncEngine.calibrate(c,db,server,server+3600000,SystemClock.elapsedRealtime());check(LibrarySync.pending(db).getJSONObject(0).getLong("at")<=server+1000,"migrated v0.24 future operation can upload after calibration");}finally{l.close();}}
  JSONObject reply(long at,String chapter,int offset)throws Exception{return new JSONObject().put("cursor",1).put("ack",new JSONArray()).put("changes",new JSONArray().put(new JSONObject().put("id",UUID.randomUUID().toString()).put("kind","progress").put("book",BOOK).put("at",at).put("value",LibrarySync.position(chapter,offset,chapter.equals("991")?0:1,2,"Remote"))));}
  static final String BOOK="999991234567890";
  void revisionChecks(LocalLibrary l,String original)throws Exception{
@@ -108,7 +108,8 @@ public final class SyncRegressionChecks extends Instrumentation {
    return revisedNeighbor;
   };
   r.versions=null;
-  ui(()->r.check(false,false));r.worker.submit(()->{}).get(4,TimeUnit.SECONDS);waitForIdleSync();
+  ui(()->r.check(false,false));r.worker.submit(()->{}).get(4,TimeUnit.SECONDS);
+  r.worker.submit(()->{}).get(4,TimeUnit.SECONDS);waitForIdleSync();
   check(l.chapter(BOOK,"992").getString("text").startsWith("邻章修订"),"batch updates revised cached neighbor");
   check(reader.anchor==15&&reader.chapter.getString("id").equals("991"),"neighbor update does not move active reader");
   JSONObject v3=new JSONObject(v2.toString()).put("item_version","v3").put("text","改文"+prefix+unique);
@@ -123,6 +124,50 @@ public final class SyncRegressionChecks extends Instrumentation {
   r.remote=(path,body)->{throw new java.io.IOException("offline");};
   ui(()->r.check(true,true));r.worker.submit(()->{}).get(3,TimeUnit.SECONDS);
   check(OfflineStore.read(db,BOOK,"991").getString("item_version").equals("v3"),"failure retains downloaded body");
+  // Simulate v0.44 having seen the latest catalogue without checking the download.
+  JSONObject catalogue=new JSONObject().put("991","v3").put("992","v2");
+  for(String id:new String[]{"993","994","995","996"}){
+   JSONObject copy=new JSONObject(old.toString()).put("id",id);
+   if(id.equals("995"))copy.put("item_version","new");
+   if(id.equals("996"))copy.put("item_version","old");
+   offline.save(id,copy);
+   catalogue.put(id,"new");
+  }
+  db.execSQL("UPDATE offline_chapters SET verified_version=NULL WHERE book=?",new Object[]{BOOK});
+  r.context.getSharedPreferences("chapter_revisions",0).edit().putString(BOOK,catalogue.toString()).commit();
+  List<String> requests=Collections.synchronizedList(new ArrayList<>());
+  CountDownLatch pending=new CountDownLatch(1),resume=new CountDownLatch(1),done=new CountDownLatch(1);
+  r.versions=null;
+  r.remote=(path,body)->{
+   if(body==null)return catalogue;
+   String id=body.getString("chapter");
+   requests.add(id);
+   if(id.equals("994")&&pending.getCount()>0){pending.countDown();resume.await(5,TimeUnit.SECONDS);}
+   if(id.equals("996"))done.countDown();
+   return new JSONObject(old.toString()).put("id",id).put("text","升级后核验"+id).put("item_version","new");
+  };
+  NovelApi foreground=new NovelApi(r.context,l);
+  foreground.chapterFetcher=(b,id)->{
+   ui(()->r.check(false,false));
+   r.worker.schedule(()->{},1400,TimeUnit.MILLISECONDS).get(4,TimeUnit.SECONDS);
+   check(requests.isEmpty(),"full check yields to foreground reading requests");
+   return old;
+  };
+  foreground.fetchChapter(BOOK,"991");
+  check(pending.await(8,TimeUnit.SECONDS),"batch reaches unopened legacy downloads");
+  ui(()->{check(reader.canTurn(),"reader stays interactive during batch");r.pause();});
+  resume.countDown();
+  r.worker.submit(()->{}).get(3,TimeUnit.SECONDS);
+  check(OfflineStore.read(db,BOOK,"993").getString("text").equals("升级后核验993")&&
+    !OfflineStore.read(db,BOOK,"994").has("item_version"),"interrupted batch preserves completed rows only");
+  r.versions=null;
+  ui(r::enter);
+  check(done.await(12,TimeUnit.SECONDS),"resumed batch reaches last stale download");
+  r.worker.submit(()->{}).get(3,TimeUnit.SECONDS);waitForIdleSync();
+  check(requests.equals(Arrays.asList("993","994","994","996")),"resume skips verified and matching v0.44 bodies");
+  check(DatabaseUtils.longForQuery(db,"SELECT COUNT(*) FROM offline_chapters WHERE book=? AND verified_version='new'",new String[]{BOOK})==4,"all downloads checkpointed");
+  check(reader.anchor==15&&reader.chapter.getString("id").equals("991")&&l.progress(BOOK).getInt("offset")==15&&
+   op.equals(DatabaseUtils.stringForQuery(db,"SELECT op FROM sync_state WHERE kind='progress' AND book=?",new String[]{BOOK})),"whole book verification leaves reading and sync progress untouched");
   JSONObject before=l.chapter(BOOK,"991");
   new OfflineStore(l,BOOK).delete(getTargetContext());
   check(!ChapterRevisions.replace(l,BOOK,"991",before,v1)&&!l.hasChapter(BOOK,"991"),"delete during update stays deleted");

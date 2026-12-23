@@ -20,12 +20,17 @@ public final class OfflineChecks extends Activity {
     if("upgrade".equals(getIntent().getStringExtra("mode"))){
      try(LocalLibrary old=new LocalLibrary(this)){
       SQLiteDatabase db=old.getWritableDatabase();
+      db.execSQL("DROP TABLE offline_chapters");
+      db.execSQL("CREATE TABLE offline_chapters(book TEXT,chapter TEXT,json TEXT NOT NULL,PRIMARY KEY(book,chapter))");
+      db.execSQL("INSERT INTO offline_chapters VALUES(?,?,?)",new Object[]{"1","9",chapter(9).toString()});
       db.execSQL("DROP TABLE offline_tasks");
       db.execSQL("CREATE TABLE offline_tasks(book TEXT PRIMARY KEY,name TEXT NOT NULL,plan TEXT,whole INTEGER DEFAULT 0,error TEXT)");
       db.execSQL("INSERT INTO offline_tasks VALUES('1','failed','[1]',0,'部分章节暂不可用，请稍后重试'),('2','paused','[2]',0,NULL),('3','full','[3]',0,'存储空间不足')");
       db.setVersion(5);
      }
      try(LocalLibrary upgraded=new LocalLibrary(this)){
+      check(upgraded.hasChapter("1","9")&&android.database.DatabaseUtils.longForQuery(upgraded.getReadableDatabase(),
+       "SELECT COUNT(*) FROM offline_chapters WHERE verified_version IS NULL",null)==1,"legacy download retained for verification");
       check(OfflineStore.pending(upgraded).equals(java.util.Collections.singletonList("1")),"only failed downloads auto-resume");
       check(new OfflineStore(upgraded,"2").plan.size()==1,"pause retains original range");
      }
@@ -42,7 +47,7 @@ public final class OfflineChecks extends Activity {
     SQLiteDatabase db=lib.getWritableDatabase();
     String mode=getIntent().getStringExtra("mode");
     if("seed".equals(mode)){
-     check(db.getVersion()==6&&lib.hasChapter("802","1"),"migration preserves cached chapters");
+     check(db.getVersion()==7&&lib.hasChapter("802","1"),"migration preserves cached chapters");
      lib.chapter("801","1",chapter(1));
      db.execSQL("UPDATE chapters SET bytes=?,used=1",new Object[]{LocalLibrary.CACHE_LIMIT-500});
      lib.chapter("801","2",chapter(2));

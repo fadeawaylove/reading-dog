@@ -11,7 +11,7 @@ import org.json.*;
 final class OfflineStore {
  static void create(SQLiteDatabase db){
   db.execSQL("CREATE TABLE offline_tasks(book TEXT PRIMARY KEY,name TEXT NOT NULL,plan TEXT,whole INTEGER DEFAULT 0,error TEXT,automatic INTEGER NOT NULL DEFAULT 0)");
-  db.execSQL("CREATE TABLE offline_chapters(book TEXT,chapter TEXT,json TEXT NOT NULL,PRIMARY KEY(book,chapter))");
+  db.execSQL("CREATE TABLE offline_chapters(book TEXT,chapter TEXT,json TEXT NOT NULL,verified_version TEXT,PRIMARY KEY(book,chapter))");
  }
  final SQLiteDatabase db;
  final String book;
@@ -61,7 +61,7 @@ final class OfflineStore {
       throw new IllegalStateException("正文已更新，请重试下载");
     }catch(JSONException ignored){}
    }
-   db.execSQL("INSERT OR REPLACE INTO offline_chapters VALUES(?,?,?)",new Object[]{book,id,body.toString()});
+   db.execSQL("INSERT OR REPLACE INTO offline_chapters(book,chapter,json,verified_version) VALUES(?,?,?,?)",new Object[]{book,id,body.toString(),body.optString("item_version")});
    db.delete("chapters","book=? AND chapter=?",new String[]{book,id});
    db.setTransactionSuccessful();
   }finally{db.endTransaction();}
