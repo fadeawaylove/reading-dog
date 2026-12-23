@@ -66,6 +66,8 @@ public final class Server {
         if(path.equals("/api/v1/search")){Map<String,String> q=query(x.getRequestURI().getRawQuery());String keyword=q.getOrDefault("keyword","").trim();int offset=Integer.parseInt(q.getOrDefault("offset","0"));NovelApi.SearchPage page=novel.search(keyword,offset,q.getOrDefault("search_id",""),q.getOrDefault("passback","0"));JSONArray books=new JSONArray();for(Book b:page.books)books.put(publicJson(b.raw));json(x,200,new JSONObject().put("books",books).put("more",page.more).put("next",page.next).put("search_id",page.searchId).put("passback",page.passback));return;}
         Matcher detail=Pattern.compile("^/api/v1/books/([0-9]+)$").matcher(path);if(detail.matches()){json(x,200,publicJson(novel.detail(detail.group(1)).raw));return;}
         Matcher directory=Pattern.compile("^/api/v1/books/([0-9]+)/directory$").matcher(path);if(directory.matches()){Map<String,String> q=query(x.getRequestURI().getRawQuery());json(x,200,new JSONObject().put("items",novel.directory(directory.group(1),"true".equals(q.get("force")))));return;}
+        Matcher versions=Pattern.compile("^/api/v1/books/([0-9]+)/versions$").matcher(path);
+        if(versions.matches()){json(x,200,comments.versions(versions.group(1),false));return;}
         Matcher chapter=Pattern.compile("^/api/v1/books/([0-9]+)/chapters/([0-9]+)$").matcher(path);if(chapter.matches()){json(x,200,publicJson(novel.chapter(chapter.group(1),chapter.group(2))));return;}
         if(path.equals("/api/v1/media")){Map<String,String> q=query(x.getRequestURI().getRawQuery());sendMedia(x,q.get("url"));return;}
         if(path.equals("/api/v1/time")){json(x,200,new JSONObject().put("server_time",System.currentTimeMillis()));return;}
@@ -76,9 +78,12 @@ public final class Server {
       if(!x.getRequestMethod().equals("POST")){json(x,405,new JSONObject().put("error","请求方法无效"));return;}
       JSONObject body=new JSONObject(new String(readLimited(x.getRequestBody(),2*1024*1024),java.nio.charset.StandardCharsets.UTF_8));
       if(path.equals("/api/v1/sync")){json(x,200,sync.exchange(body));return;}
+      if(path.equals("/api/v1/chapters/revision")){
+        json(x,200,publicJson(comments.revision(body.getString("book"),body.getString("chapter"),body.optBoolean("manual"))));return;
+      }
       if(path.equals("/api/v1/comments/metadata")){json(x,200,comments.metadata(body.getString("book"),body.getString("chapter")));return;}
       if(path.equals("/api/v1/comments/stats")){
-        var stats=comments.stats(body.getString("book"),body.getString("chapter"),body.getString("version"));
+        var stats=comments.verifiedStats(body.getString("book"),body.getString("chapter"),body.getString("version"));
         x.getResponseHeaders().set("X-Stats-Cache",stats.status());
         json(x,200,stats.response(body.optBoolean("include_verification")));return;
       }

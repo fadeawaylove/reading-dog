@@ -45,14 +45,16 @@ with tempfile.TemporaryDirectory(prefix="reading-dog-routes-") as folder:
                 time.sleep(0.1)
         assert request("/api/v1/time")[0] == 200
         assert request("/api/v1/time", auth=False)[0] == 401
-        for route in ["search", "detail", "directory", "chapter", "page-metadata",
-                      "comments/metadata", "comments/stats", "comments/page"]:
+        for route in ["search", "detail", "directory", "chapter", "page-metadata"]:
             assert request("/api/v1/" + route, {})[0] == 404, route
-        assert request("/api/v1/media?url=https%3A%2F%2Fp3.byteimg.com%2Fa")[0] == 404
+        for route in ["chapters/revision", "comments/metadata", "comments/stats", "comments/page"]:
+            assert request("/api/v1/" + route, {}, auth=False)[0] == 401, route
+            assert request("/api/v1/" + route, {})[0] == 400, route
+        assert request("/api/v1/media")[0] == 400
         assert request("/api/v1/sync", {
             "device": "route-fixture", "cursor": 0, "operations": []
         })[0] == 200
-        print("PASS health, auth, time, sync; all 9 content/media routes absent")
+        print("PASS health, auth, time, sync; legacy routes absent; comments and media validate requests")
     finally:
         process.terminate()
         process.wait(timeout=10)

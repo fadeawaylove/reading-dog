@@ -13,6 +13,9 @@ import java.util.zip.GZIPInputStream;
 
 /** All network operations are synchronous here; callers use the bounded worker pool. */
 final class NovelApi {
+  static final class ChapterUnavailable extends IOException{
+    ChapterUnavailable(){super("正文暂不可用（110），稍后自动重试");}
+  }
   static final class EmptyResponse extends IOException{EmptyResponse(){super("服务返回空响应，请重试");}}
   static final String BASE="https://api5-normal-sinfonlinec.fqnovel.com";
   interface Transport{String request(String url,Map<String,String> headers,JSONObject body)throws Exception;}
@@ -35,7 +38,8 @@ final class NovelApi {
   }
   static Map<String,String> headers(JSONObject p)throws Exception{Map<String,String> h=new LinkedHashMap<>();JSONObject o=p.getJSONObject("headers");Iterator<String> it=o.keys();while(it.hasNext()){String k=it.next();h.put(k,o.getString(k));}return h;}
   JSONObject signed(String path,List<String[]> pairs,JSONObject p,JSONObject body)throws Exception{
-    StringBuilder q=new StringBuilder();for(String[] pair:pairs){if(q.length()>0)q.append('&');q.append(pair[0]).append('=').append(pair[1]);}long ms=System.currentTimeMillis(),ts=ms/1000;Map<String,String> h=headers(p);h.put("X-Argus",ProtocolCrypto.argus(q.toString(),ts,ProtocolCrypto.RANDOM.nextInt(0x7fffffff)));h.put("X-Ladon",ProtocolCrypto.ladon(ts,ProtocolCrypto.random(4)));h.put("X-Helios",ProtocolCrypto.ladon(ts,ProtocolCrypto.random(4)));h.put("X-Khronos",Long.toString(ts));h.put("x-ss-req-ticket",Long.toString(ms));h.put("x-reading-request",ms+"-"+ProtocolCrypto.RANDOM.nextInt(2000000000));h.put("Authorization","Bearer");JSONObject r=new JSONObject(transport.request(BASE+path+"?"+q,h,body));if(r.optInt("code",-1)!=0)throw new IOException("服务请求失败（"+r.optString("code")+"）");return r;
+    StringBuilder q=new StringBuilder();for(String[] pair:pairs){if(q.length()>0)q.append('&');q.append(pair[0]).append('=').append(pair[1]);}long ms=System.currentTimeMillis(),ts=ms/1000;Map<String,String> h=headers(p);h.put("X-Argus",ProtocolCrypto.argus(q.toString(),ts,ProtocolCrypto.RANDOM.nextInt(0x7fffffff)));h.put("X-Ladon",ProtocolCrypto.ladon(ts,ProtocolCrypto.random(4)));h.put("X-Helios",ProtocolCrypto.ladon(ts,ProtocolCrypto.random(4)));h.put("X-Khronos",Long.toString(ts));h.put("x-ss-req-ticket",Long.toString(ms));h.put("x-reading-request",ms+"-"+ProtocolCrypto.RANDOM.nextInt(2000000000));h.put("Authorization","Bearer");JSONObject r=new JSONObject(transport.request(BASE+path+"?"+q,h,body));if(path.equals("/reading/reader/batch_full/v")&&r.optInt("code")==110&&"ERROR".equals(r.optString("message",r.optString("msg"))))throw new ChapterUnavailable();
+    if(r.optInt("code",-1)!=0)throw new IOException("服务请求失败（"+r.optString("code")+"）");return r;
   }
   static String encode(String s)throws Exception{return URLEncoder.encode(s,"UTF-8").replace("+","%20").replace("*","%2A").replace("%7E","~");}
   static void before(List<String[]> pairs,String k,String[] value){int i=0;while(i<pairs.size()&&!pairs.get(i)[0].equals(k))i++;pairs.add(i,value);}
@@ -64,13 +68,26 @@ final class NovelApi {
   }
   List<String[]> contentPairs(JSONObject p)throws Exception{List<String[]> out=new ArrayList<>();JSONArray a=p.getJSONArray("query_defaults");for(int i=0;i<a.length();i++){JSONArray x=a.getJSONArray(i);String k=x.getString(0);if(k.equals("bookshelf_search_plan"))break;if(k.equals("_rticket"))continue;if(k.equals("host_abi"))out.add(new String[]{"_rticket",Long.toString(System.currentTimeMillis())});out.add(new String[]{k,x.getString(1)});}return out;}
   static String profileIdentity(JSONObject profile)throws JSONException{return profile.getJSONArray("query_defaults").getJSONArray(0).getString(1);}
-  boolean refreshContentProfile(JSONObject failed)throws Exception{
+  boolean refreshContentProfile(JSONObject failed)throws Exception{return refreshContentProfile(failed,false);}
+  private boolean refreshContentProfile(JSONObject failed,boolean chapterError)throws Exception{
     synchronized(context){BackendPrefs prefs=context.getBackendPrefs("api_profiles",0);String current=prefs.getString("content","");
       if(!current.isEmpty()&&!profileIdentity(new JSONObject(current)).equals(profileIdentity(failed)))return true;
       long now=System.currentTimeMillis(),last=prefs.getLong("content_reinitialized_at",0);if(now>=last&&now-last<60000)return false;
-      if(!prefs.edit().remove("content").putLong("content_reinitialized_at",now).commit())throw new IOException("无法更新阅读配置");
+      BackendPrefs.Editor changes=prefs.edit();
+      if(chapterError){
+        // One session repair per outage, even after a process restart.
+        long prior=prefs.getLong("content_110_at",0);
+        if(prior>0&&(prefs.getLong("content_ok_at",0)<=prior||now-prior<3600000))return false;
+        changes.putLong("content_110_at",now);
+      }
+      if(!changes.remove("content").putLong("content_reinitialized_at",now).commit())throw new IOException("无法更新阅读配置");
       // Initialize while holding the same lock: concurrent readers reuse this one profile.
-      profile("content");BackendContext.log("Reinitialized anonymous content after an empty response");return true;
+      try{profile("content");}
+      catch(Exception error){
+        prefs.edit().putString("content",failed.toString()).commit();
+        throw error;
+      }
+      return true;
     }
   }
   // Independently verified native directory route supplies each chapter's exact word count.
@@ -92,6 +109,32 @@ final class NovelApi {
     }
   }
   JSONObject chapterRequest(String bookId,String chapterId,JSONObject p)throws Exception{
+    context.checkChapter(chapterId);
+    JSONObject chapter;
+    try{chapter=fetchContent(bookId,chapterId,p);}
+    catch(ChapterUnavailable first){
+      System.err.println("chapter_fetch code=110 event=retry");
+      Thread.sleep(750);
+      try{chapter=fetchContent(bookId,chapterId,p);}
+      catch(ChapterUnavailable repeated){
+        try{
+          if(!refreshContentProfile(p,true))throw repeated;
+          chapter=fetchContent(bookId,chapterId,profile("content"));
+        }catch(Exception failure){
+          context.deferChapter(chapterId);
+          System.err.println("chapter_fetch code=110 event=cooldown");
+          throw failure;
+        }
+      }
+      System.err.println("chapter_fetch code=110 event=recovered");
+    }
+    BackendPrefs prefs=context.getBackendPrefs("api_profiles",0);
+    long repaired=prefs.getLong("content_110_at",0);
+    if(repaired>0&&prefs.getLong("content_ok_at",0)<=repaired)
+      prefs.edit().putLong("content_ok_at",System.currentTimeMillis()).commit();
+    return chapter;
+  }
+  private JSONObject fetchContent(String bookId,String chapterId,JSONObject p)throws Exception{
     String identity=profileIdentity(p);if(!identity.equals(keyIdentity)){sessionKey=null;keyIdentity="";}if(sessionKey==null){String did=p.getJSONArray("query_defaults").getJSONArray(1).getString(1);JSONObject body=new JSONObject().put("content",ProtocolCrypto.registerContent(did,ProtocolCrypto.random(16))).put("keyver",1);JSONObject r=signed("/reading/crypt/registerkey",contentPairs(p),p,body);byte[] key=ProtocolCrypto.unwrap(r.getJSONObject("data").getString("key"),ProtocolCrypto.REGISTER_KEY);if(key.length!=16)throw new IOException("正文密钥无效");sessionKey=key;keyIdentity=identity;}
     List<String[]> pairs=contentPairs(p);pairs.add(new String[]{"item_ids",chapterId});pairs.add(new String[]{"key_register_ts","0"});pairs.add(new String[]{"book_id",bookId});pairs.add(new String[]{"req_type","1"});JSONObject r;try{r=signed("/reading/reader/batch_full/v",pairs,p,null);}catch(Exception e){sessionKey=null;throw e;}JSONObject item=r.getJSONObject("data").optJSONObject(chapterId);if(item==null)throw new IOException("当前章节暂不可用");String html;try{html=ProtocolCrypto.chapter(item.getString("content"),sessionKey);}catch(Exception e){sessionKey=null;throw new IOException("正文解密失败，请重试",e);}JSONObject chapter=ChapterContent.parse(chapterId,item.optString("title"),html);store.chapter(bookId,chapterId,chapter);return chapter;
   }

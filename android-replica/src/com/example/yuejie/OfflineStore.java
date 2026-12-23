@@ -52,6 +52,15 @@ final class OfflineStore {
  void save(String id,JSONObject body){
   db.beginTransaction();
   try{
+   // A revision check may have finished while the download was fetching images.
+   if(read(db,book,id)!=null){db.setTransactionSuccessful();return;}
+   try(Cursor c=db.rawQuery("SELECT json FROM chapters WHERE book=? AND chapter=?",new String[]{book,id})){
+    if(c.moveToFirst())try{
+     JSONObject current=new JSONObject(c.getString(0));
+     if(current.has("item_version")&&!current.optString("item_version").equals(body.optString("item_version")))
+      throw new IllegalStateException("正文已更新，请重试下载");
+    }catch(JSONException ignored){}
+   }
    db.execSQL("INSERT OR REPLACE INTO offline_chapters VALUES(?,?,?)",new Object[]{book,id,body.toString()});
    db.delete("chapters","book=? AND chapter=?",new String[]{book,id});
    db.setTransactionSuccessful();

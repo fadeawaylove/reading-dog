@@ -2,6 +2,7 @@ package com.example.yuejie;
 import org.json.*;import java.io.*;import java.util.*;import java.util.concurrent.*;
 /** Read-only paragraph comments. Endpoints, body digest and sort=0 verified independently. */
 final class ParagraphCommentApi {
+ final ParagraphReferences references=new ParagraphReferences(this);
  final NovelApi api;final LocalLibrary library;final CommentStore cache;
  ParagraphCommentApi(BackendContext c,LocalLibrary l){this(c,l,NovelApi::http);}
  ParagraphCommentApi(BackendContext c,LocalLibrary l,NovelApi.Transport transport){api=new NovelApi(c,l,transport);library=l;cache=new CommentStore(c);}
@@ -23,7 +24,22 @@ final class ParagraphCommentApi {
   Map<String,String> defaults=new HashMap<>();JSONArray a=p.getJSONArray("query_defaults");for(int i=0;i<a.length();i++){JSONArray v=a.getJSONArray(i);defaults.put(v.getString(0),v.getString(1));}
   String query="aid=1967&iid="+defaults.get("iid")+"&device_platform=android&compliance_status=0&device_id="+defaults.get("device_id");long ms=System.currentTimeMillis(),ts=ms/1000;Map<String,String> h=new HashMap<>();h.put("User-Agent","Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36");h.put("Accept-Encoding","gzip");h.put("X-Argus",ProtocolCrypto.argus(query,ts,ProtocolCrypto.RANDOM.nextInt(0x7fffffff),ProtocolCrypto.utf(body.toString())));h.put("X-Ladon",ProtocolCrypto.ladon(ts,ProtocolCrypto.random(4)));h.put("X-Helios",ProtocolCrypto.ladon(ts,ProtocolCrypto.random(4)));h.put("X-Khronos",Long.toString(ts));h.put("x-ss-req-ticket",Long.toString(ms));String raw=api.transport.request(NovelApi.BASE+path+"?"+query,h,body);if(raw==null||raw.trim().isEmpty())throw new NovelApi.EmptyResponse();JSONObject r=new JSONObject(raw);if(r.optInt("code",-1)!=0)throw new IOException("段评请求失败（"+r.optString("code")+"）");return r.getJSONObject("data");
  }
- JSONObject versions(String book,boolean force)throws Exception{String key=key("versions",book,"","","","");CommentStore.Entry old=cache.get(key);if(!force&&old!=null&&!old.stale)return old.value;JSONObject p=api.profile("content");List<String[]> pairs=api.contentPairs(p);pairs.add(new String[]{"book_id",book});pairs.add(new String[]{"book_type","0"});pairs.add(new String[]{"need_version","true"});JSONObject data=api.signed("/reading/bookapi/directory/all_items/v",pairs,p,null).getJSONObject("data"),out=new JSONObject();JSONArray items=data.getJSONArray("item_data_list");for(int i=0;i<items.length();i++){JSONObject x=items.getJSONObject(i);String v=x.optString("version");if(!v.isEmpty())out.put(x.getString("item_id"),v);}cache.put(key,out);return out;}
+ synchronized JSONObject versions(String book,boolean force)throws Exception{String key=key("versions",book,"","","","");CommentStore.Entry old=cache.get(key,TimeUnit.MINUTES.toMillis(2));if(!force&&old!=null&&!old.stale)return old.value;JSONObject p=api.profile("content");List<String[]> pairs=api.contentPairs(p);pairs.add(new String[]{"book_id",book});pairs.add(new String[]{"book_type","0"});pairs.add(new String[]{"need_version","true"});JSONObject data=api.signed("/reading/bookapi/directory/all_items/v",pairs,p,null).getJSONObject("data"),out=new JSONObject();JSONArray items=data.getJSONArray("item_data_list");for(int i=0;i<items.length();i++){JSONObject x=items.getJSONObject(i);String v=x.optString("version");if(!v.isEmpty())out.put(x.getString("item_id"),v);}cache.put(key,out);return out;}
+ // A download may have no comment mapping. Revision checks still work for it.
+ synchronized JSONObject revision(String book,String chapter,boolean manual)throws Exception{
+  NovelApi.id(book);NovelApi.id(chapter);
+  String k=key("mapping",book,chapter,"","","");
+  String before=versions(book,manual).optString(chapter);
+  if(before.isEmpty())throw new IOException("无法确认章节版本");
+  CommentStore.Entry prior=cache.get(k);
+  if(!manual&&prior!=null&&!prior.stale&&before.equals(prior.value.optString("item_version")))return prior.value;
+  JSONObject fresh=api.chapterRequest(book,chapter,api.profile("content"));
+  if(!before.equals(versions(book,true).optString(chapter)))
+   throw new IOException("正文版本已更新，请稍后重试");
+  fresh.put("item_version",before);
+  if(fresh.optBoolean("paragraph_mapping"))cache.put(k,fresh);
+  return fresh;
+ }
  JSONObject metadata(String book,String chapter)throws Exception{return metadata(book,chapter,()->true);}
  synchronized JSONObject metadata(String book,String chapter,java.util.function.BooleanSupplier active)throws Exception{
   NovelApi.id(book);NovelApi.id(chapter);
@@ -33,9 +49,11 @@ final class ParagraphCommentApi {
   String mappingKey=key("mapping",book,chapter,"","","");
   CommentStore.Entry cached=cache.get(mappingKey);
   JSONObject existing=library.chapter(book,chapter);
-  if(cached!=null&&!cached.stale&&(existing==null||
+  CommentStore.Entry known=cache.get(key("versions",book,"","","",""));
+  if(cached!=null&&!cached.stale&&(known==null||known.value.optString(chapter).equals(cached.value.optString("item_version")))&&(existing==null||
       cached.value.optString("text").equals(existing.optString("text"))))return cached.value;
 
+  api.context.checkChapter(chapter);
   // Offline readers may never issue the chapter GET that normally repairs an expired profile.
   JSONObject prior=api.profile("content");
   try{return refreshMapping(book,chapter,active,mappingKey);}
@@ -79,6 +97,11 @@ final class ParagraphCommentApi {
  }
  private final ConcurrentMap<String,FutureTask<Stats>> pendingStats=new ConcurrentHashMap<>();
 
+ Stats verifiedStats(String book,String chapter,String version)throws Exception{
+  JSONObject mapping=metadata(book,chapter);
+  if(!version.equals(mapping.optString("item_version")))throw new IOException("正文版本已更新，请重试段评");
+  return references.resolve(book,chapter,version,mapping,stats(book,chapter,version));
+ }
  Stats stats(String book,String chapter,String version)throws Exception{
   String k=key("stats",book,chapter,version,"","");
   // Share both success and failure for overlapping requests, without locking other chapters.
@@ -110,6 +133,7 @@ final class ParagraphCommentApi {
   JSONObject out=new JSONObject();
   JSONObject result=request("/novel/commentapi/idea/list/"+chapter+"/v1",
       new JSONObject().put("chapter_id",chapter).put("item_version",version));
+  if(!version.equals(result.optString("item_version",version)))throw new IOException("段评版本不一致");
   JSONObject raw=result.getJSONObject("data");
   for(String id:raw.keySet()){
    if(!id.matches("[0-9]+"))continue;
@@ -208,14 +232,14 @@ final class ParagraphCommentApi {
  // Preserve all other whitespace and characters so a different paragraph is still rejected.
  static boolean sameParagraph(String left,String right){return withoutTerminators(left).equals(withoutTerminators(right));}
  static String withoutTerminators(String text){int end=text.length();while(end>0&&(text.charAt(end-1)=='\n'||text.charAt(end-1)=='\r'))end--;return text.substring(0,end);}
- void validateParagraph(String book,String chapter,String version,String para,String expected)throws Exception{
+ JSONArray validateParagraph(String book,String chapter,String version,String para,String expected)throws Exception{
   // The phone may still have a valid mapping after the server has restarted.
   JSONObject mapping=metadata(book,chapter);
   if(version.equals(mapping.optString("item_version"))){
    JSONArray paragraphs=mapping.optJSONArray("paragraph_meta");
    for(int i=0;paragraphs!=null&&i<paragraphs.length();i++){
     JSONObject p=paragraphs.getJSONObject(i);
-    if(para.equals(p.optString("id"))&&sameParagraph(expected,p.optString("text")))return;
+    if(para.equals(p.optString("id"))&&sameParagraph(expected,p.optString("text")))return paragraphs;
    }
   }
   throw new IOException("段落与当前章节映射不一致，请刷新章节");
@@ -226,15 +250,50 @@ final class ParagraphCommentApi {
   JSONObject pos=expand.optJSONObject("comment_pos");return book.equals(expand.optString("book_id"))&&chapter.equals(common.optString("group_id"))&&pos!=null&&pos.optInt("start_para_index",-1)==pid&&pos.optInt("end_para_index",-1)==pid;
  }
  JSONObject comments(String book,String chapter,String version,String para,String cursor,String expected)throws Exception{
-  validateParagraph(book,chapter,version,para,expected);
-  CommentStore.Entry previous=cache.get(key("page",book,chapter,version,para,cursor));
-  if(previous!=null&&!previous.stale)return previous.value;
+  JSONArray paragraphs=validateParagraph(book,chapter,version,para,expected);
+  String source=references.source(book,chapter,version,para);
+  String pageKey=key("page",book,chapter,version,source,cursor);
+  CommentStore.Entry previous=cache.get(pageKey,STATS_TTL);
+  JSONObject page=previous!=null&&!previous.stale?previous.value:readPage(book,chapter,version,source,cursor,paragraphs);
+  if(page.optBoolean("rejected"))throw new IOException("无法确认段评与正文对应关系");
+  if(page.has("quote")&&!sameParagraph(expected,page.getString("quote")))
+   throw new IOException("评论引用的文字已变化，暂不显示");
+  if(previous==null||previous.stale)cache.put(pageKey,page);
+  page.remove("quote");
+  return page;
+ }
+ JSONObject readPage(String book,String chapter,String version,String para,String cursor,JSONArray paragraphs)throws Exception{
   int pid=Integer.parseInt(para);JSONObject business=new JSONObject().put("book_id",book).put("item_version",version).put("para_index",pid);JSONObject body=new JSONObject().put("business_param",business).put("chapter_id",chapter).put("comment_source",2).put("comment_type",1).put("count",20).put("group_type",15).put("sort",0);if(!cursor.isEmpty())body.put("cursor",cursor);
   JSONObject raw=request("/novel/commentapi/comment/list/"+chapter+"/v1",body),info=raw.getJSONObject("common_list_info");JSONArray data=raw.optJSONArray("data_list"),items=new JSONArray();
+  JSONObject extra=raw.optJSONObject("extra");
+  String summary=extra==null?"":withoutTerminators(extra.optString("para_content"));
+  String current="",quote="";
+  for(int i=0;i<paragraphs.length();i++){
+   JSONObject p=paragraphs.getJSONObject(i);
+   if(para.equals(p.optString("id"))){current=p.getString("text");break;}
+  }
   if(data!=null)for(int i=0;i<data.length();i++){JSONObject comment=data.getJSONObject(i).getJSONObject("comment"),common=comment.getJSONObject("common"),expand=comment.getJSONObject("expand");if(!belongsToParagraph(common,expand,book,chapter,pid))continue;
+   String original=withoutTerminators(expand.optString("para_src_content"));
+   // The thread summary is only one selection. Other comments can cover
+   // different ranges of the same paragraph, including the complete text.
+   if(original.isEmpty())original=summary;
+   boolean nativeMatch=ParagraphReferences.matches(current,original,expand.optJSONObject("comment_pos"));
+   if(nativeMatch){
+    if(!quote.isEmpty()&&!sameParagraph(quote,current))items=new JSONArray();
+    quote=current;
+   }else{
+    if(!quote.isEmpty()&&!sameParagraph(quote,original))continue;
+    if(ParagraphReferences.target(paragraphs,para,original).isEmpty())continue;
+    quote=original;
+   }
    JSONObject user=common.getJSONObject("user_info").getJSONObject("base_info"),content=common.getJSONObject("content"),stat=comment.optJSONObject("stat");JSONArray images=new JSONArray();JSONObject container=content.optJSONObject("image_data_list");JSONArray list=container==null?null:container.optJSONArray("image_data");if(list!=null)for(int j=0;j<list.length();j++){JSONObject image=list.getJSONObject(j);String url=secure(image.optString("web_uri"));if(url.startsWith("https://"))images.put(new JSONObject().put("url",url).put("width",image.optInt("width")).put("height",image.optInt("height")));}
    items.put(new JSONObject().put("id",comment.getString("comment_id")).put("name",user.optString("user_name","读者")).put("avatar",secure(user.optString("user_avatar"))).put("text",content.optString("text")).put("images",images).put("likes",stat==null?0:stat.optLong("digg_count")).put("create_timestamp",common.optLong("create_timestamp",0)));
   }
-  if(data!=null&&data.length()>0&&items.length()==0)throw new IOException("无法确认段评与正文对应关系");String next=info.optString("cursor");boolean more=info.optBoolean("has_more")&&!next.isEmpty()&&!next.equals(cursor);JSONObject page=new JSONObject().put("schema",3).put("items",items).put("cursor",next).put("more",more).put("total",info.optLong("total"));cache.put(key("page",book,chapter,version,para,cursor),page);return page;
+  String next=info.optString("cursor");boolean more=info.optBoolean("has_more")&&!next.isEmpty()&&!next.equals(cursor);JSONObject page=new JSONObject().put("schema",3).put("items",items).put("cursor",next).put("more",more).put("total",info.optLong("total"));if(!quote.isEmpty())page.put("quote",quote);
+  if(data!=null&&items.length()!=data.length()){
+   page.put("total",items.length());
+   if(items.length()==0)page.put("rejected",true);
+  }
+  return page;
  }
 }

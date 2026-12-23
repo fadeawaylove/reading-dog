@@ -70,6 +70,65 @@ public final class SyncRegressionChecks extends Instrumentation {
   l=new LocalLibrary(c);db=l.getWritableDatabase();try{check(db.getVersion()==6&&LibrarySync.pending(db).length()==1,"v0.24 schema migration preserves unsent operations");LibrarySync.putMeta(db,"clock_initialized","1");SyncEngine.calibrate(c,db,server,server+3600000,SystemClock.elapsedRealtime());check(LibrarySync.pending(db).getJSONObject(0).getLong("at")<=server+1000,"migrated v0.24 future operation can upload after calibration");}finally{l.close();}}
  JSONObject reply(long at,String chapter,int offset)throws Exception{return new JSONObject().put("cursor",1).put("ack",new JSONArray()).put("changes",new JSONArray().put(new JSONObject().put("id",UUID.randomUUID().toString()).put("kind","progress").put("book",BOOK).put("at",at).put("value",LibrarySync.position(chapter,offset,chapter.equals("991")?0:1,2,"Remote"))));}
  static final String BOOK="999991234567890";
+ void revisionChecks(LocalLibrary l,String original)throws Exception{
+  ChapterRevisions r=reader.revisions;
+  SQLiteDatabase db=l.getReadableDatabase();
+  String op=DatabaseUtils.stringForQuery(db,"SELECT op FROM sync_state WHERE kind='progress' AND book=?",new String[]{BOOK});
+  String prefix="新版插入的序言。";
+  String unique="这是用于准确定位的唯一开篇内容，随后是此前的文章。"+original;
+  JSONObject old=l.chapter(BOOK,"991");
+  JSONObject v1=new JSONObject(old.toString()).put("item_version","v1").put("text",unique);
+  JSONObject v2=new JSONObject(old.toString()).put("item_version","v2").put("text",prefix+unique);
+  check(ChapterRevisions.replace(l,BOOK,"991",old,v1),"ordinary cache replaced");
+  check(!ChapterRevisions.replace(l,BOOK,"991",old,v2),"reject late older write");
+  OfflineStore offline=new OfflineStore(l,BOOK);
+  offline.save("991",v1);
+  check(!ChapterRevisions.replace(l,BOOK,"991",old,v2),"late cache result cannot replace newer offline copy");
+  CountDownLatch started=new CountDownLatch(1),release=new CountDownLatch(1);
+  int[] calls={0};
+  r.remote=(path,body)->{
+   if(body==null)return new JSONObject().put("991","v2").put("992","v1");
+   calls[0]++;started.countDown();release.await(4,TimeUnit.SECONDS);return new JSONObject(v2.toString());
+  };
+  ui(()->{r.connected=()->true;r.check(false,false);});
+  check(started.await(3,TimeUnit.SECONDS),"automatic refresh reached network");
+  ui(()->check(reader.canTurn()&&reader.chapter.optString("text").equals(original),"old body stays readable while refresh waits"));
+  release.countDown();
+  r.worker.submit(()->{}).get(5,TimeUnit.SECONDS);waitForIdleSync();ready();
+  check(reader.chapter.optString("text").equals(prefix+unique),"live body replaced after network response");
+  check(new OfflineStore(l,BOOK).saved.contains("991")&&OfflineStore.read(db,BOOK,"991").getString("item_version").equals("v2"),"offline stays offline");
+  check(ChapterRevisions.displayOffset(reader.chapter,15)==15+prefix.length(),"insertions keep local position");
+  check(reader.anchor==15&&l.progress(BOOK).getInt("offset")==15&&op.equals(DatabaseUtils.stringForQuery(db,"SELECT op FROM sync_state WHERE kind='progress' AND book=?",new String[]{BOOK})),"refresh does not change progress or sync operation");
+  ui(()->r.check(false,false));r.worker.submit(()->{}).get(3,TimeUnit.SECONDS);
+  check(calls[0]==1,"unchanged version skips download");
+  JSONObject revisedNeighbor=new JSONObject(l.chapter(BOOK,"992").toString()).put("item_version","v2").put("text","邻章修订"+original);
+  r.remote=(path,body)->{
+   if(body==null)return new JSONObject().put("991","v2").put("992","v2");
+   if(!body.getString("chapter").equals("992"))throw new AssertionError("unchanged chapter downloaded");
+   return revisedNeighbor;
+  };
+  r.versions=null;
+  ui(()->r.check(false,false));r.worker.submit(()->{}).get(4,TimeUnit.SECONDS);waitForIdleSync();
+  check(l.chapter(BOOK,"992").getString("text").startsWith("邻章修订"),"batch updates revised cached neighbor");
+  check(reader.anchor==15&&reader.chapter.getString("id").equals("991"),"neighbor update does not move active reader");
+  JSONObject v3=new JSONObject(v2.toString()).put("item_version","v3").put("text","改文"+prefix+unique);
+  r.remote=(path,body)->{
+   if(body==null||!body.getBoolean("manual"))throw new AssertionError("mismatch must bypass caches");
+   return v3;
+  };
+  ui(()->{r.lastCheck=-10000;r.mismatch("991");});
+  r.worker.submit(()->{}).get(4,TimeUnit.SECONDS);waitForIdleSync();ready();
+  check(reader.chapter.optString("item_version").equals("v3")&&reader.anchor==15,"mapping mismatch updates active copy without a progress edit");
+  check(ChapterRevisions.translate("旧正文","短",500)==0&&ChapterRevisions.translate("旧正文","新正文",-2)==-2,"shortened text and title anchors");
+  r.remote=(path,body)->{throw new java.io.IOException("offline");};
+  ui(()->r.check(true,true));r.worker.submit(()->{}).get(3,TimeUnit.SECONDS);
+  check(OfflineStore.read(db,BOOK,"991").getString("item_version").equals("v3"),"failure retains downloaded body");
+  JSONObject before=l.chapter(BOOK,"991");
+  new OfflineStore(l,BOOK).delete(getTargetContext());
+  check(!ChapterRevisions.replace(l,BOOK,"991",before,v1)&&!l.hasChapter(BOOK,"991"),"delete during update stays deleted");
+  l.chapter(BOOK,"991",before);
+  r.connected=()->false;
+ }
  void resume()throws Exception{
   Context c=getTargetContext();LocalLibrary l=new LocalLibrary(c);SQLiteDatabase db=l.getWritableDatabase();check(l.books(false).isEmpty()&&LibrarySync.pending(db).length()==0,"requires empty isolated emulator application data");SyncEngine engine=SyncEngine.get(c);SyncEngine.Remote original=engine.remote;
   ReaderSettings settings=new ReaderSettings(c);boolean oldComments=settings.comments;settings.comments=false;settings.save();
@@ -82,6 +141,7 @@ public final class SyncRegressionChecks extends Instrumentation {
    LibrarySync.merge(db,reply(System.currentTimeMillis()+500,"991",15));
    reader=(ReaderActivity)startActivitySync(new Intent(c,ReaderActivity.class).putExtra("book_id",BOOK).putExtra("book_name","Fixture").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));ui(()->{reader.directorySource=(b,f)->dir;reader.source=(b,ch)->l.chapter(b,ch);});ready();
    check(reader.anchor==15,"open uses incoming progress before showing first page");
+   revisionChecks(l,text);
    ui(()->reader.openInitial(new JSONArray().put(dir.optJSONObject(1)),false,true));
    check(!reader.busy&&reader.anchor==15&&l.progress(BOOK).getString("chapter").equals("991"),
        "missing chapter never applies the offset to a different chapter");

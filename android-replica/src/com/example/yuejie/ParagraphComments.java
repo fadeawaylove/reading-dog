@@ -9,14 +9,14 @@ final class ParagraphComments {
  volatile int warmGeneration;String warmWindow="";
  volatile int nearbyGeneration;String nearbyWindow="";Future<?> warmTask;
  android.net.ConnectivityManager network;android.net.ConnectivityManager.NetworkCallback networkCallback;
- void networkRecovered(){if(closed||!a.foreground)return;cache().resetFailures();if(pendingRetry!=null)resumeRetry();if(layer!=null){pageFailed=false;for(String requested:new ArrayList<>(panelPages.keySet())){CommentStore.Entry entry=cache().cached(scope(),requested);if(entry==null||entry.stale){retryPage(requested);return;}}if(displayed.isEmpty())load(false);else ensureAhead();}else nearby();}
+ void networkRecovered(){if(closed||!a.foreground)return;if(a.revisions!=null)a.revisions.check(false,false);cache().resetFailures();if(pendingRetry!=null)resumeRetry();if(layer!=null){pageFailed=false;for(String requested:new ArrayList<>(panelPages.keySet())){CommentStore.Entry entry=cache().cached(scope(),requested);if(entry==null||entry.stale){retryPage(requested);return;}}if(displayed.isEmpty())load(false);else ensureAhead();}else nearby();}
  void registerNetwork(){try{network=(android.net.ConnectivityManager)a.getSystemService(android.content.Context.CONNECTIVITY_SERVICE);networkCallback=new android.net.ConnectivityManager.NetworkCallback(){public void onAvailable(android.net.Network n){NovelApi.MAIN.post(()->networkRecovered());}};network.registerDefaultNetworkCallback(networkCallback);}catch(Exception ignored){}}
  void unregisterNetwork(){try{if(network!=null&&networkCallback!=null)network.unregisterNetworkCallback(networkCallback);}catch(Exception ignored){}}
  void contentPrefetchChanged(){nearbyGeneration++;nearbyWindow="";stopWarm();cache().prune();if(a.settings.commentPrefetch){warmUpcoming();if(layer!=null)ensureAhead();else nearby();}}
  boolean mappingStale;
  void metadataChanged(JSONObject value){String next=value.optString("item_version");if(layer!=null&&!panelVersion.equals(next))dismiss();metadata=value;version=next;mappingStale=false;}
  boolean versionProblem(Exception error){String message=error==null?"":error.getMessage();return message!=null&&(message.contains("正文版本")||message.contains("正文已更新")||message.contains("映射不一致"));}
- void mappingInvalid(String id){if(!id.equals(chapterId))return;cancelVerification();mappingStale=true;stopWarm();snapshots.remove(id);chapterCounts.remove(id);api.cache.remove(ParagraphCommentApi.key("mapping",a.bookId,id,"","",""));cache().prune();if(layer!=null){loading=false;pageFailed=true;status.setText("正文版本已变化 · 请重新验证段评");footer.setText("点击重新验证");footer.setOnClickListener(view->{dismiss();retry();});}}
+ void mappingInvalid(String id){if(!id.equals(chapterId))return;a.revisions.mismatch(id);cancelVerification();mappingStale=true;stopWarm();snapshots.remove(id);chapterCounts.remove(id);api.cache.remove(ParagraphCommentApi.key("mapping",a.bookId,id,"","",""));cache().prune();if(layer!=null){loading=false;pageFailed=true;status.setText("正文版本已变化 · 请重新验证段评");footer.setText("点击重新验证");footer.setOnClickListener(view->{dismiss();retry();});}}
  void nearby(){
   if(closed||mappingStale||layer!=null||!a.foreground||!a.settings.comments||!a.settings.commentPrefetch||a.surface==null||a.surface.frame==null||a.chapter==null)return;
   ReaderSurface.Frame frame=a.surface.frame;int at=frame.pageIndex,end=Math.min(frame.layout.pages.size()-1,at+2);ReaderPaginator.Page first=frame.layout.pages.get(at),last=frame.layout.pages.get(end);
@@ -121,7 +121,10 @@ final class ParagraphComments {
      for(int i=0;i<entries;i++)loadStats(token,id);
     });
    }catch(Exception e){
-    NovelApi.MAIN.post(()->recover(token,id,()->loadMapping(token,id,data,false)));
+    NovelApi.MAIN.post(()->{
+     if(valid(token,id)&&versionProblem(e))a.revisions.mismatch(id);
+     recover(token,id,()->loadMapping(token,id,data,false));
+    });
    }
   });
  }
@@ -171,6 +174,7 @@ final class ParagraphComments {
    }catch(Exception e){
     NovelApi.MAIN.post(()->{
      if(!active.getAsBoolean()||!v.equals(version))return;
+     if(versionProblem(e))a.revisions.mismatch(id);
      if(attempt>0)checkLater(token,id,v,visit,attempt);
      else recover(token,id,()->loadStats(token,id));
     });

@@ -32,10 +32,79 @@ public final class BackendRecoveryChecks {
   api.stats("123","777","v1");
   ok(failed.await(4,TimeUnit.SECONDS),"confirmation failed as simulated");
   ok(api.stats("123","777","v1").counts().optInt("1")==1,"keep first response during retry delay");
-  contentRecovery();firstRead();statsCache();partialStats();
+  exactReferences();contentRecovery();firstRead();statsCache();partialStats();
   ok(retried.await(35,TimeUnit.SECONDS),"background retry without reader traffic");
   JSONObject merged=settled(api,"123","777","v1").counts();
   ok(calls.get()==3&&merged.optInt("1")==1&&merged.optInt("2")==3,"retry merges original response once");
+ }
+ void exactReferences()throws Exception{
+  BackendContext ctx=new BackendContext(Files.createTempDirectory("reading-dog-refs-"),Path.of("backend/assets"));
+  LocalLibrary db=new LocalLibrary();
+  ctx.getBackendPrefs("api_profiles",0).edit().putString("content",fakeProfile(new NovelApi(ctx,db),"1111").toString()).commit();
+  JSONObject mapping=ChapterContent.parse("777","test","<p idx='0'>新版</p><p idx='1'>保留</p><p idx='2'>重复</p><p idx='3'>重复</p><p idx='4'>移动</p><p idx='8'>前文和原文</p><p idx='9'>局部原文</p>").put("item_version","v1");
+  JSONObject range=new JSONObject().put("start_word_pos",2).put("end_word_pos",4);
+  ok(!ParagraphReferences.matches("原文其他","原文",range),"wrong offset rejected even for an exact substring");
+  ok(!ParagraphReferences.matches("局部原文","原文",null),"unlocated fragments rejected");
+  ok(!ParagraphReferences.matches("局部原文","原文",range.put("end_word_pos",5)),"wrong end rejected");
+  AtomicInteger lookups=new AtomicInteger(),empty=new AtomicInteger();
+  ParagraphCommentApi api=new ParagraphCommentApi(ctx,db,(url,h,body)->{
+   if(url.contains("idea/list")){
+    JSONObject counts=new JSONObject();
+    for(int n:new int[]{0,1,8,9,29,42,50,60})counts.put(""+n,new JSONObject().put("count",n==1||n==8?2:1));
+    return new JSONObject().put("code",0).put("data",new JSONObject().put("data",counts)).toString();
+   }
+   if(!url.contains("comment/list"))throw new AssertionError("unexpected route");
+   int pid=body.getJSONObject("business_param").getInt("para_index");
+   lookups.incrementAndGet();
+   String text=switch(pid){case 0->"旧版";case 1->"保留\n";case 8,9->"原文";case 29->"移动";case 42->"重复";case 50->"消失";default->"新版";};
+   JSONObject common=new JSONObject().put("group_id",pid==60?"888":"777")
+     .put("content",new JSONObject().put("text","评论")).put("user_info",new JSONObject().put("base_info",new JSONObject()));
+   JSONObject expand=new JSONObject().put("book_id","123").put("para_src_content",text)
+     .put("comment_pos",new JSONObject().put("start_para_index",pid).put("end_para_index",pid));
+   JSONObject comment=new JSONObject().put("comment_id","comment-"+pid).put("common",common).put("expand",expand);
+   JSONObject data=new JSONObject().put("extra",new JSONObject().put("para_content",text))
+     .put("common_list_info",new JSONObject().put("total",1))
+     .put("data_list",new JSONArray().put(new JSONObject().put("comment",comment)));
+   if(pid==8||pid==9){
+    // A thread summary can quote only the suffix, while a second comment quotes the whole paragraph.
+    expand.getJSONObject("comment_pos").put("start_word_pos",pid==8?3:2).put("end_word_pos",4);
+    if(pid==8){
+     JSONObject full=new JSONObject(comment.toString()).put("comment_id","full");
+     full.getJSONObject("expand").put("para_src_content","前文和原文").getJSONObject("comment_pos")
+        .put("start_word_pos",0).put("end_word_pos",5);
+     data.getJSONArray("data_list").put(new JSONObject().put("comment",full));
+     data.getJSONObject("common_list_info").put("total",2);
+    }
+   }
+   if(pid==1){
+    JSONObject wrong=new JSONObject(comment.toString()).put("comment_id","unrelated");
+    wrong.getJSONObject("expand").put("para_src_content","另一段");
+    data.getJSONArray("data_list").put(new JSONObject().put("comment",wrong));
+    data.getJSONObject("common_list_info").put("total",2);
+   }
+   if(pid==29&&empty.getAndIncrement()==0)data.put("data_list",new JSONArray());
+   return new JSONObject().put("code",0).put("data",data).toString();
+  });
+  api.cache.put(ParagraphCommentApi.key("mapping","123","777","","",""),mapping);
+  long end=System.nanoTime()+TimeUnit.SECONDS.toNanos(6);
+  ParagraphCommentApi.Stats result;
+  do{
+   result=api.verifiedStats("123","777","v1");
+   if(!result.verifying())break;
+   Thread.sleep(50);
+  }while(System.nanoTime()<end);
+  JSONObject counts=result.counts();
+  ok(!result.verifying()&&counts.length()==4&&counts.optLong("8")==2&&counts.optLong("9")==1&&counts.optLong("1")==1&&counts.optLong("4")==1,
+     "only exact references, including unique moves, reach bubbles: "+counts);
+  ok(api.comments("123","777","v1","8","","前文和原文").getJSONArray("items").length()==2,
+     "mixed whole and partial quotes both open");
+  ok(lookups.get()==9,"verification shared across polls, retry only the empty list");
+  JSONObject mixed=api.comments("123","777","v1","1","","保留");
+  ok(mixed.getJSONArray("items").length()==1&&mixed.getLong("total")==1,"mixed historical comments excluded");
+  JSONObject page=api.comments("123","777","v1","4","","移动");
+  ok(page.getJSONArray("items").getJSONObject(0).getString("id").equals("comment-29"),"open moved paragraph with original scope");
+  try{api.comments("123","777","v1","0","","新版");throw new AssertionError("stale text accepted");}
+  catch(java.io.IOException expected){ok(true,"reject stale cached client request");}
  }
  void firstRead()throws Exception{
   BackendContext ctx=new BackendContext(Files.createTempDirectory("reading-dog-first-"),Path.of("backend/assets"));
@@ -252,5 +321,57 @@ public final class BackendRecoveryChecks {
   try{restarted.validateParagraph("123","777",bad[0],bad[1],bad[2]);throw new AssertionError("incorrect paragraph accepted");}
   catch(java.io.IOException expected){ok(expected.getMessage().contains("映射不一致"),"reject mismatched version, paragraph ID or text");}
  }
+ // Existing identical revisions share a verified body. A manual refresh always checks upstream.
+ int beforeRevision=batches[0];
+ ok(restarted.revision("123","777",false).getString("item_version").equals("v1")&&batches[0]==beforeRevision,"reuse verified body");
+ restarted.revision("123","777",true);
+ ok(batches[0]==beforeRevision+1,"manual revision bypasses body cache");
+ AtomicInteger snapshots=new AtomicInteger();
+ ParagraphCommentApi changing=new ParagraphCommentApi(ctx,new LocalLibrary(),(url,h,b)->{
+  String raw=wire.request(url,h,b);
+  return url.contains("directory/all_items")&&snapshots.incrementAndGet()>1?raw.replace("v1","v2"):raw;
+ });
+ try{changing.revision("123","777",true);throw new AssertionError("mixed revision");}
+ catch(java.io.IOException expected){ok(expected.getMessage().contains("正文版本已更新"),"mid-fetch change rejected");}
+ // Upstream returned HTTP 200 and a business error only on the chapter request.
+ AtomicInteger failures=new AtomicInteger(1),attempts=new AtomicInteger();
+ NovelApi.Transport errors=(url,h,body)->{
+  if(url.contains("batch_full")){
+   attempts.incrementAndGet();
+   if(failures.getAndDecrement()>0)return "{\"code\":110,\"message\":\"ERROR\"}";
+  }
+  return wire.request(url,h,body);
+ };
+ profiles.edit().remove("content_reinitialized_at").commit();
+ registrations[0]=0;
+ ParagraphCommentApi transientError=new ParagraphCommentApi(ctx,new LocalLibrary(),errors);
+ ok(transientError.metadata("123","777").getBoolean("paragraph_mapping")&&registrations[0]==0&&attempts.get()==2,
+    "transient 110 retries without resetting the profile");
+ failures.set(2);
+ ParagraphCommentApi recover=new ParagraphCommentApi(ctx,new LocalLibrary(),errors);
+ ok(recover.metadata("123","777").getString("item_version").equals("v1")&&registrations[0]==1,
+    "repeated chapter 110 recovers once and verifies the version");
+ failures.set(20);
+ attempts.set(0);
+ profiles.edit().remove("content_reinitialized_at").remove("content_110_at").commit();
+ long[] clock={0};
+ ctx.nanoTime=()->clock[0];
+ ParagraphCommentApi blocked=new ParagraphCommentApi(ctx,new LocalLibrary(),errors);
+ for(int i=0;i<3;i++){
+  try{blocked.metadata("123","777");throw new AssertionError("persistent 110 accepted");}
+  catch(java.io.IOException expected){ok(expected.getMessage().contains("110"),"preserve error code");}
+ }
+ ok(attempts.get()==3&&registrations[0]==2,"cooldown limits repeat traffic");
+ clock[0]=TimeUnit.SECONDS.toNanos(61);
+ profiles.edit().remove("content_reinitialized_at").putLong("content_110_at",System.currentTimeMillis()-7200000).remove("content_ok_at").commit();
+ try{new NovelApi(new BackendContext(ctx.data,ctx.assets),new LocalLibrary(),errors).chapter("123","777");throw new AssertionError();}
+ catch(java.io.IOException expected){ok(attempts.get()==5&&registrations[0]==2,"restart cannot loop through session repairs");}
+ failures.set(0);
+ ok(blocked.metadata("123","777").getBoolean("paragraph_mapping"),"recheck after cooldown uses fresh verified data");
+ NovelApi.Transport unrelated=(url,h,body)->url.contains("directory/all_items")?"{\"code\":110}":wire.request(url,h,body);
+ try{new ParagraphCommentApi(ctx,new LocalLibrary(),unrelated).metadata("123","777");throw new AssertionError();}
+ catch(java.io.IOException expected){ok(registrations[0]==2,"no recovery for unrelated route");}
+ profiles.edit().remove("content_reinitialized_at").commit();
+
  }
 }

@@ -67,6 +67,25 @@ public final class SyncChecks extends Instrumentation {
   JSONArray edits=LibrarySync.pending(db);
   for(int i=0;i<edits.length();i++)LibrarySync.merge(da,reply(13,new JSONArray(),edits.getJSONObject(i)));
   ok(!a.bookmark("123","456",12)&&a.bookmark("123","456",20),"two independent bookmark edits sync back");
+  if(options.containsKey("revisionBook")){
+    String book=options.getString("revisionBook"),chapter=options.getString("revisionChapter");
+    JSONObject versions=BackendClient.get(target,"/api/v1/books/"+book+"/versions");
+    JSONObject req=new JSONObject().put("book",book).put("chapter",chapter);
+    JSONObject newest=BackendClient.request(target,"/api/v1/chapters/revision",req.put("manual",true));
+    ok(versions.getString(chapter).equals(newest.getString("item_version")),"live version and revision agree");
+    try(LocalLibrary sample=new LocalLibrary(new Isolated(target,unique+"revision"))){
+      JSONObject outdated=new JSONObject().put("text","过期正文").put("id",chapter);
+      sample.chapter(book,chapter,outdated);
+      ok(ChapterRevisions.replace(sample,book,chapter,outdated,newest),"live body replaces stale cached fixture");
+      OfflineStore downloaded=new OfflineStore(sample,book);
+      sample.getWritableDatabase().delete("chapters","book=?",new String[]{book});
+      downloaded.save(chapter,outdated);
+      JSONObject copy=BackendClient.request(target,"/api/v1/chapters/revision",req.put("manual",false));
+      ok(ChapterRevisions.replace(sample,book,chapter,outdated,copy),"live revision updates isolated offline fixture");
+      JSONObject meta=BackendClient.request(target,"/api/v1/comments/metadata",req);
+      ok(meta.getString("text").equals(OfflineStore.read(sample.getReadableDatabase(),book,chapter).getString("text")),"offline text matches live comments");
+    }
+  }
   if("true".equals(options.getString("liveShelf"))){
     Isolated fresh=new Isolated(target,unique+"live");
     SyncEngine engine=new SyncEngine(fresh);

@@ -7,6 +7,18 @@ import java.util.*;
 /** File-backed upstream identities; Android configuration never enters this service. */
 final class BackendContext {
   final Path data,assets;
+  java.util.function.LongSupplier nanoTime=System::nanoTime;
+  private final LinkedHashMap<String,Long> deferred=new LinkedHashMap<>();
+  synchronized void checkChapter(String chapter)throws NovelApi.ChapterUnavailable{
+    Long until=deferred.get(chapter);
+    if(until==null)return;
+    if(nanoTime.getAsLong()-until<0)throw new NovelApi.ChapterUnavailable();
+    deferred.remove(chapter);
+  }
+  synchronized void deferChapter(String chapter){
+    deferred.put(chapter,nanoTime.getAsLong()+java.util.concurrent.TimeUnit.MINUTES.toNanos(1));
+    if(deferred.size()>256)deferred.remove(deferred.keySet().iterator().next());
+  }
   final Map<String,BackendPrefs> prefs=new HashMap<>();
   BackendContext(Path data,Path assets)throws IOException{this.data=data;this.assets=assets;Files.createDirectories(data);}
   BackendContext getApplicationBackendContext(){return this;}

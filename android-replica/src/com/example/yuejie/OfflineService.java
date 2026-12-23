@@ -153,7 +153,10 @@ public final class OfflineService extends Service {
   return body!=null&&id.equals(body.optString("id"))&&!body.optString("text").trim().isEmpty()&&!BodyImages.needsUpgrade(body);
  }
  static void saveImage(Context context,Job job,String url)throws Exception{
-  File target=OfflineStore.image(context,job.book,url);
+  saveImage(context,job.book,url,job::active);
+ }
+ static void saveImage(Context context,String book,String url,java.util.function.BooleanSupplier active)throws Exception{
+  File target=OfflineStore.image(context,book,url);
   if(target.isFile())return;
   File temp=File.createTempFile("offline-",".part",context.getCacheDir());
   try{
@@ -167,7 +170,7 @@ public final class OfflineService extends Service {
    if(temp.length()>ReaderImages.BYTE_LIMIT)throw new IOException("插图过大");
    ReaderImages.decode(temp).recycle();
    synchronized(OfflineService.class){
-    if(!job.active())return;
+    if(!active.getAsBoolean())throw new IOException("下载已取消");
     File dir=target.getParentFile();
     if(!dir.isDirectory()&&!dir.mkdirs()||!temp.renameTo(target))throw new IOException("无法保存插图");
    }
