@@ -2,10 +2,10 @@ package com.example.yuejie;
 import org.json.*;import java.io.*;import java.util.*;import java.util.concurrent.*;
 /** Read-only paragraph comments. Endpoints, body digest and sort=0 verified independently. */
 final class ParagraphCommentApi {
- final ParagraphReferences references=new ParagraphReferences(this);
+ final ParagraphReferences references;
  final NovelApi api;final LocalLibrary library;final CommentStore cache;
  ParagraphCommentApi(BackendContext c,LocalLibrary l){this(c,l,NovelApi::http);}
- ParagraphCommentApi(BackendContext c,LocalLibrary l,NovelApi.Transport transport){api=new NovelApi(c,l,transport);library=l;cache=new CommentStore(c);}
+ ParagraphCommentApi(BackendContext c,LocalLibrary l,NovelApi.Transport transport){api=new NovelApi(c,l,transport);library=l;cache=new CommentStore(c);references=new ParagraphReferences(this);}
  static String key(String kind,String book,String chapter,String version,String para,String cursor){return (kind.equals("page")?"page-v2":kind)+":"+book+":"+chapter+":"+version+":"+para+":"+cursor;}
  JSONObject request(String path,JSONObject body)throws Exception{
   JSONObject p=api.profile("content");
@@ -251,6 +251,8 @@ final class ParagraphCommentApi {
  }
  JSONObject comments(String book,String chapter,String version,String para,String cursor,String expected)throws Exception{
   JSONArray paragraphs=validateParagraph(book,chapter,version,para,expected);
+  MovedParagraphs.Link moved=references.route(book,chapter,version,para,paragraphs);
+  if(moved!=null)return references.open(book,chapter,version,para,cursor,paragraphs,moved);
   String source=references.source(book,chapter,version,para);
   String pageKey=key("page",book,chapter,version,source,cursor);
   CommentStore.Entry previous=cache.get(pageKey,STATS_TTL);
@@ -263,6 +265,9 @@ final class ParagraphCommentApi {
   return page;
  }
  JSONObject readPage(String book,String chapter,String version,String para,String cursor,JSONArray paragraphs)throws Exception{
+  return readPage(book,chapter,version,para,cursor,paragraphs,null);
+ }
+ JSONObject readPage(String book,String chapter,String version,String para,String cursor,JSONArray paragraphs,MovedParagraphs.Link moved)throws Exception{
   int pid=Integer.parseInt(para);JSONObject business=new JSONObject().put("book_id",book).put("item_version",version).put("para_index",pid);JSONObject body=new JSONObject().put("business_param",business).put("chapter_id",chapter).put("comment_source",2).put("comment_type",1).put("count",20).put("group_type",15).put("sort",0);if(!cursor.isEmpty())body.put("cursor",cursor);
   JSONObject raw=request("/novel/commentapi/comment/list/"+chapter+"/v1",body),info=raw.getJSONObject("common_list_info");JSONArray data=raw.optJSONArray("data_list"),items=new JSONArray();
   JSONObject extra=raw.optJSONObject("extra");
@@ -276,15 +281,27 @@ final class ParagraphCommentApi {
    String original=withoutTerminators(expand.optString("para_src_content"));
    // The thread summary is only one selection. Other comments can cover
    // different ranges of the same paragraph, including the complete text.
-   if(original.isEmpty())original=summary;
-   boolean nativeMatch=ParagraphReferences.matches(current,original,expand.optJSONObject("comment_pos"));
-   if(nativeMatch){
-    if(!quote.isEmpty()&&!sameParagraph(quote,current))items=new JSONArray();
-    quote=current;
+   JSONObject position=expand.optJSONObject("comment_pos");
+   if(moved!=null){
+    // Never infer an individual comment's selection from the thread summary.
+    if(!MovedParagraphs.matches(moved,expand.optString("item_version"),original,position))continue;
+    quote=moved.text();
    }else{
-    if(!quote.isEmpty()&&!sameParagraph(quote,original))continue;
-    if(ParagraphReferences.target(paragraphs,para,original).isEmpty())continue;
-    quote=original;
+    boolean ownQuote=!original.isEmpty();
+    if(!ownQuote)original=summary;
+    boolean nativeMatch=ParagraphReferences.matches(current,original,position);
+    if(nativeMatch){
+     if(!quote.isEmpty()&&!sameParagraph(quote,current))items=new JSONArray();
+     quote=current;
+    }else{
+     if(!quote.isEmpty()&&!sameParagraph(quote,original))continue;
+     if(ParagraphReferences.target(paragraphs,para,original).isEmpty()){
+      if(cursor.isEmpty()&&ownQuote&&MovedParagraphs.whole(original,position))
+       references.moves.remember(book,chapter,version,para,expand.optString("item_version"),original);
+      continue;
+     }
+     quote=original;
+    }
    }
    JSONObject user=common.getJSONObject("user_info").getJSONObject("base_info"),content=common.getJSONObject("content"),stat=comment.optJSONObject("stat");JSONArray images=new JSONArray();JSONObject container=content.optJSONObject("image_data_list");JSONArray list=container==null?null:container.optJSONArray("image_data");if(list!=null)for(int j=0;j<list.length();j++){JSONObject image=list.getJSONObject(j);String url=secure(image.optString("web_uri"));if(url.startsWith("https://"))images.put(new JSONObject().put("url",url).put("width",image.optInt("width")).put("height",image.optInt("height")));}
    items.put(new JSONObject().put("id",comment.getString("comment_id")).put("name",user.optString("user_name","读者")).put("avatar",secure(user.optString("user_avatar"))).put("text",content.optString("text")).put("images",images).put("likes",stat==null?0:stat.optLong("digg_count")).put("create_timestamp",common.optLong("create_timestamp",0)));

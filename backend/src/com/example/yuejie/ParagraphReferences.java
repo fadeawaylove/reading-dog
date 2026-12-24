@@ -15,7 +15,8 @@ final class ParagraphReferences {
        t.setDaemon(true);
        return t;
      });
- ParagraphReferences(ParagraphCommentApi api){this.api=api;}
+ final MovedParagraphs moves;
+ ParagraphReferences(ParagraphCommentApi api){this.api=api;moves=new MovedParagraphs(api.api.context);}
 
  // Resolve only against the exact text received by the reader, never a nearby index.
  static String target(JSONArray paragraphs,String source,String quote){
@@ -71,7 +72,59 @@ final class ParagraphReferences {
    api.cache.put(key("thread",book,chapter,version,route.getKey(),""),
        new JSONObject().put("source",route.getValue()));
   }
+  for(var candidate:moves.find(book,chapter,version,mapping.optJSONArray("paragraph_meta")).entrySet()){
+   String dest=candidate.getKey();
+   if(sources.containsKey(dest))continue;
+   MovedParagraphs.Link link=candidate.getValue();
+   String pageKey=movedKey(book,chapter,version,dest,"",link);
+   CommentStore.Entry entry=api.cache.get(pageKey,STATS_TTL);
+   if(entry==null||entry.stale){
+    checking=true;
+    verifyMoved(book,chapter,version,dest,mapping.getJSONArray("paragraph_meta"),link,pageKey);
+    continue;
+   }
+   int shown=entry.value.getJSONArray("items").length();
+   if(shown==0||!sameParagraph(entry.value.optString("quote"),link.text()))continue;
+   counts.put(dest,shown);
+   api.cache.put(key("thread",book,chapter,version,dest,""),new JSONObject().put("moved",link.key()));
+  }
   return new Stats(counts,input.status(),checking);
+ }
+
+ private static String movedKey(String book,String chapter,String version,String dest,String cursor,MovedParagraphs.Link link){
+  return key("moved",book,chapter,version,dest,link.key()+":"+cursor);
+ }
+ private void verifyMoved(String book,String chapter,String version,String dest,JSONArray paragraphs,MovedParagraphs.Link link,String pageKey){
+  if(!pending.add(pageKey))return;
+  try{
+   workers.execute(()->{
+    try{open(book,chapter,version,dest,"",paragraphs,link);}
+    catch(Exception failure){
+     if(failure instanceof InterruptedException)Thread.currentThread().interrupt();
+     api.cache.put(pageKey,new JSONObject().put("items",new JSONArray()),STATS_TTL-5000);
+    }finally{pending.remove(pageKey);}
+   });
+  }catch(RejectedExecutionException busy){pending.remove(pageKey);}
+ }
+ MovedParagraphs.Link route(String book,String chapter,String version,String dest,JSONArray paragraphs)throws java.io.IOException{
+  CommentStore.Entry route=api.cache.get(key("thread",book,chapter,version,dest,""));
+  // A phone can still hold a verified bubble after this process lost its page cache.
+  if(route==null||route.stale)return moves.find(book,chapter,version,paragraphs).get(dest);
+  if(!route.value.has("moved"))return null;
+  MovedParagraphs.Link link=moves.find(book,chapter,version,paragraphs).get(dest);
+  if(link==null||!link.key().equals(route.value.optString("moved")))throw new java.io.IOException("段评原文已变化或不唯一");
+  return link;
+ }
+ JSONObject open(String book,String chapter,String version,String dest,String cursor,JSONArray paragraphs,MovedParagraphs.Link link)throws Exception{
+  String k=movedKey(book,chapter,version,dest,cursor,link);
+  CommentStore.Entry cached=api.cache.get(k,STATS_TTL);
+  JSONObject page=cached!=null&&!cached.stale?cached.value:
+    api.readPage(book,link.chapter(),link.version(),link.para(),cursor,paragraphs,link);
+  if(page.optBoolean("rejected")||!sameParagraph(link.text(),page.optString("quote")))
+   throw new java.io.IOException("无法确认跨章段评原文");
+  if(cached==null||cached.stale)api.cache.put(k,page);
+  page.remove("quote");
+  return page;
  }
 
  String source(String book,String chapter,String version,String dest){

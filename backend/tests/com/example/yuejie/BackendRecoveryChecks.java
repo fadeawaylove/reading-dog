@@ -32,7 +32,7 @@ public final class BackendRecoveryChecks {
   api.stats("123","777","v1");
   ok(failed.await(4,TimeUnit.SECONDS),"confirmation failed as simulated");
   ok(api.stats("123","777","v1").counts().optInt("1")==1,"keep first response during retry delay");
-  exactReferences();contentRecovery();firstRead();statsCache();partialStats();
+  exactReferences();movedThreads();contentRecovery();firstRead();statsCache();partialStats();
   ok(retried.await(35,TimeUnit.SECONDS),"background retry without reader traffic");
   JSONObject merged=settled(api,"123","777","v1").counts();
   ok(calls.get()==3&&merged.optInt("1")==1&&merged.optInt("2")==3,"retry merges original response once");
@@ -105,6 +105,69 @@ public final class BackendRecoveryChecks {
   ok(page.getJSONArray("items").getJSONObject(0).getString("id").equals("comment-29"),"open moved paragraph with original scope");
   try{api.comments("123","777","v1","0","","新版");throw new AssertionError("stale text accepted");}
   catch(java.io.IOException expected){ok(true,"reject stale cached client request");}
+ }
+ ParagraphCommentApi.Stats confirmed(ParagraphCommentApi api,String book,String chapter,String version)throws Exception{
+  long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(7);
+  while(System.nanoTime()<deadline){
+   var stats=api.verifiedStats(book,chapter,version);
+   if(!stats.verifying())return stats;
+   Thread.sleep(40);
+  }
+  throw new AssertionError("reference verification timed out");
+ }
+ void movedThreads()throws Exception{
+  BackendContext ctx=new BackendContext(Files.createTempDirectory("reading-dog-moved-"),Path.of("backend/assets"));
+  LocalLibrary db=new LocalLibrary();
+  ctx.getBackendPrefs("api_profiles",0).edit().putString("content",fakeProfile(new NovelApi(ctx,db),"1111").toString()).commit();
+  String a="长段原文甲".repeat(15),b="长段原文乙".repeat(16),c="测试工资 800元的场景".repeat(6),d="这是被另外两段明确定位的一段文字。",e="这段 LY 科技文字不同".repeat(15);
+  String[] quotes={a,b,c,d,e,"短句","被重复的原文".repeat(12)};
+  int[] ids={5,8,12,15,19,21,22};
+  NovelApi.Transport wire=(url,h,body)->{
+   JSONObject data=new JSONObject();
+   if(url.contains("idea/list")){
+    JSONObject counts=new JSONObject();
+    if(body.getString("chapter_id").equals("739"))for(int id:ids)counts.put(""+id,new JSONObject().put("count",id==15?2:1));
+    data.put("data",counts);
+   }else{
+    int id=body.getJSONObject("business_param").getInt("para_index");
+    String q=quotes[Arrays.binarySearch(ids,id)];
+    JSONArray rows=new JSONArray();
+    for(int n=0;n<(id==15?2:1);n++){
+     JSONObject common=new JSONObject().put("group_id","739").put("content",new JSONObject().put("text","评论")).put("user_info",new JSONObject().put("base_info",new JSONObject()));
+     JSONObject expand=new JSONObject().put("book_id","123").put("item_version","historical").put("para_src_content",q)
+       .put("comment_pos",new JSONObject().put("start_para_index",id).put("end_para_index",id).put("start_word_pos",0).put("end_word_pos",q.length()));
+     rows.put(new JSONObject().put("comment",new JSONObject().put("comment_id",id+"-"+n).put("common",common).put("expand",expand)));
+    }
+    data.put("common_list_info",new JSONObject().put("total",rows.length())).put("data_list",rows);
+   }
+   return new JSONObject().put("code",0).put("data",data).toString();
+  };
+  ParagraphCommentApi api=new ParagraphCommentApi(ctx,db,wire);
+  api.cache.put(ParagraphCommentApi.key("mapping","123","739","","",""),ChapterContent.parse("739","old","<p idx='5'>坐。</p>").put("item_version","v1"));
+  ok(confirmed(api,"123","739","v1").counts().isEmpty(),"never display by obsolete index");
+  api=new ParagraphCommentApi(ctx,db,wire);
+  String html="<p idx='2'>"+b+"</p><p idx='6'>"+c.replace(" ","")+"</p><p idx='9'>"+d+"</p><p idx='13'>"+e.replace(" ","")+"</p><p idx='15'>短句</p><p idx='16'>"+quotes[6]+"</p><p idx='17'>"+quotes[6]+"</p>";
+  api.cache.put(ParagraphCommentApi.key("mapping","123","865","","",""),ChapterContent.parse("865","first","<p idx='22'>"+a+"</p>").put("item_version","v2"));
+  api.cache.put(ParagraphCommentApi.key("mapping","123","866","","",""),ChapterContent.parse("866","second",html).put("item_version","v3"));
+  ok(confirmed(api,"123","865","v2").counts().optInt("22")==1,"long unique original recovered across chapters after restart");
+  JSONObject counts=confirmed(api,"123","866","v3").counts();
+  ok(counts.length()==4&&counts.optInt("2")==1&&counts.optInt("6")==1&&counts.optInt("9")==2&&counts.optInt("13")==1,"six comments recovered without short or repeated text: "+counts);
+  ok(api.comments("123","866","v3","9","",d).getJSONArray("items").length()==2,"thread opens from its original chapter");
+  api=new ParagraphCommentApi(ctx,db,wire);
+  api.cache.put(ParagraphCommentApi.key("mapping","123","865","","",""),ChapterContent.parse("865","first","<p idx='22'>"+a+"</p>").put("item_version","v2"));
+  ok(confirmed(api,"123","865","v2").counts().optInt("22")==1,"refresh route before duplicate arrives");
+  api.cache.put(ParagraphCommentApi.key("mapping","123","866","","",""),ChapterContent.parse("866","second",html).put("item_version","v3"));
+  ok(api.comments("123","866","v3","9","",d).getJSONArray("items").length()==2,"cached phone bubble opens after server restart");
+  JSONObject updated=ChapterContent.parse("866","edited",html.replace(b,"替换后的正文")).put("item_version","v4");
+  api.cache.put(ParagraphCommentApi.key("mapping","123","866","","",""),updated);
+  ok(confirmed(api,"123","866","v4").counts().isEmpty(),"without the long anchor neither shorter nor space-only matches stand alone");
+  try{api.comments("123","866","v3","9","",d);throw new AssertionError("old text accepted after revision");}
+  catch(java.io.IOException expected){ok(true,"obsolete client version rejected after revision");}
+  ok(api.references.moves.find("999","888","v2",updated.getJSONArray("paragraph_meta")).isEmpty(),"book isolation");
+  api.cache.put(ParagraphCommentApi.key("mapping","123","867","","",""),ChapterContent.parse("867","duplicate","<p idx='3'>"+a+"</p>").put("item_version","v4"));
+  ok(confirmed(api,"123","867","v4").counts().isEmpty()&&confirmed(api,"123","865","v2").counts().isEmpty(),"duplicate across chapters invalidates both routes");
+  try{api.comments("123","865","v2","22","",a);throw new AssertionError("ambiguous cached route accepted");}
+  catch(java.io.IOException expected){ok(true,"cached page cannot bypass duplicate detection");}
  }
  void firstRead()throws Exception{
   BackendContext ctx=new BackendContext(Files.createTempDirectory("reading-dog-first-"),Path.of("backend/assets"));
