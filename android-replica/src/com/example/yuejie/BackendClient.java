@@ -17,6 +17,10 @@ final class BackendClient {
   }
   static JSONObject request(Context c,String path,JSONObject body)throws Exception{
     HttpURLConnection con=open(c,ORIGIN+path);
+    if(path.equals("/api/v1/comments/stats")||path.equals("/api/v1/comments/metadata")){
+      con.setConnectTimeout((int)BubbleWindow.TIMEOUT);
+      con.setReadTimeout((int)BubbleWindow.TIMEOUT);
+    }
     try{
       if(body!=null){con.setRequestMethod("POST");con.setDoOutput(true);con.setRequestProperty("Content-Type","application/json; charset=utf-8");try(OutputStream out=con.getOutputStream()){out.write(ProtocolCrypto.utf(body.toString()));}}
       int status=con.getResponseCode();InputStream stream=status==200?con.getInputStream():con.getErrorStream();if(stream==null)throw new IOException("服务暂不可用（"+status+"）");

@@ -77,6 +77,10 @@ public final class Server {
       }
       if(!x.getRequestMethod().equals("POST")){json(x,405,new JSONObject().put("error","请求方法无效"));return;}
       JSONObject body=new JSONObject(new String(readLimited(x.getRequestBody(),2*1024*1024),java.nio.charset.StandardCharsets.UTF_8));
+      if(path.equals("/api/v1/shelf/check")){
+        JSONObject books=ShelfBatch.check(body.getJSONObject("books"),id->ShelfBatch.fetch(novel,id));
+        json(x,200,new JSONObject().put("books",publicJson(books)));return;
+      }
       if(path.equals("/api/v1/sync")){json(x,200,sync.exchange(body));return;}
       if(path.equals("/api/v1/chapters/revision")){
         json(x,200,publicJson(comments.revision(body.getString("book"),body.getString("chapter"),body.optBoolean("manual"))));return;

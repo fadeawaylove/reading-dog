@@ -1,7 +1,20 @@
 package com.example.yuejie;
 import java.util.*;import java.util.concurrent.*;
 public final class LaneChecks {
- public static void main(String[] args)throws Exception{RequestLanes lanes=new RequestLanes();ExecutorService threads=Executors.newFixedThreadPool(4);List<String> order=Collections.synchronizedList(new ArrayList<>());
+ public static void main(String[] args)throws Exception{org.json.JSONObject books=new org.json.JSONObject();
+  Map<String,CompletableFuture<org.json.JSONObject>> pending=new ConcurrentHashMap<>();
+  CountDownLatch started=new CountDownLatch(24);
+  for(int i=1;i<=24;i++)books.put(""+i,i==1);
+  CompletableFuture<org.json.JSONObject> results=CompletableFuture.supplyAsync(()->ShelfBatch.check(books,id->{
+   CompletableFuture<org.json.JSONObject> job=new CompletableFuture<>();pending.put(id,job);started.countDown();return job;
+  }));
+  if(!started.await(3,TimeUnit.SECONDS))throw new AssertionError("waited before starting all checks");
+  pending.forEach((id,job)->{if(id.equals("3"))job.completeExceptionally(new RuntimeException());
+    else job.complete(new org.json.JSONObject().put("book_id",id).put("abstract","details").put("chapter_count",10));});
+  org.json.JSONObject out=results.get(2,TimeUnit.SECONDS);
+  if(out.length()!=23||out.has("3")||out.getJSONObject("2").has("abstract")||!out.getJSONObject("1").has("abstract"))throw new AssertionError(out);
+  System.out.println("Shelf fanout OK: 24 started before any response, partial failure isolated");
+  RequestLanes lanes=new RequestLanes();ExecutorService threads=Executors.newFixedThreadPool(4);List<String> order=Collections.synchronizedList(new ArrayList<>());
   try(RequestLanes.Lease slow=lanes.enter(true,2)){
    Future<?> body=threads.submit(()->{try(RequestLanes.Lease ignored=lanes.enter(false,0)){order.add("body");}catch(Exception e){throw new RuntimeException(e);}});body.get(1,TimeUnit.SECONDS);
    CountDownLatch queued=new CountDownLatch(2);

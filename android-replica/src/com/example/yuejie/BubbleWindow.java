@@ -1,0 +1,16 @@
+package com.example.yuejie;
+
+/** Cache freshness is checked at entry, never on the displayed chapter. */
+final class BubbleWindow {
+ static final long TTL=5*60_000L, TIMEOUT=5_000L;
+ static boolean fresh(long saved,long now){return saved>0&&now>=saved&&now-saved<TTL;}
+ static boolean inTime(long start,long now){return now>=start&&now-start<TIMEOUT;}
+ static boolean nearEnd(int page,int pages){return page>=0&&page<pages&&pages-page<=2;}
+ private String attempted="";
+ boolean beginPrefetch(String id,int page,int pages){
+  if(!nearEnd(page,pages)||id.isEmpty()||id.equals(attempted))return false;
+  attempted=id;
+  return true;
+ }
+ void entered(){attempted="";}
+}

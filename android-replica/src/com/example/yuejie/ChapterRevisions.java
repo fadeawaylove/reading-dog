@@ -183,8 +183,6 @@ final class ChapterRevisions {
     for(JSONObject chapter:reader.chapters.values())if(chapter!=null&&id.equals(chapter.optString("id"))){loaded=true;break;}
     if(!loaded)return;
    }
-   if(force&&token==generation&&reader.chapter!=null&&id.equals(reader.chapter.optString("id"))
-       &&reader.chapter.optString("text").equals(fresh.optString("text"))&&reader.comments.layer==null)reader.comments.retry();
    waiting.put(id,fresh);
    apply();
   });
@@ -251,17 +249,16 @@ final class ChapterRevisions {
     if(sameLayout&&prev.optString("item_version").equals(fresh.optString("item_version")))continue;
     if(sameLayout&&pos==a.index){
      a.chapter=fresh;a.chapters.put(pos,fresh);
-     if(a.settings.comments&&!a.comments.version.equals(fresh.optString("item_version")))a.comments.retry();
+     if(a.comments.current!=null&&!a.comments.current.matches(fresh))a.comments.snapshots.remove(id);
      continue;
     }
-    a.comments.snapshots.remove(id);a.comments.chapterCounts.remove(id);
+    a.comments.snapshots.remove(id);
     a.bookPages=null;a.pageIndexKey="";a.pageIndexToken++;
     if(pos!=a.index){
      a.chapters.put(pos,fresh);a.layouts.remove(pos);a.prepare(pos);a.surface.warmPages();
     }else{
      a.comments.pause();
-     a.comments.attached="";
-     a.finishOpen(pos,a.anchor,fresh,a.loadToken,true);
+     a.layoutEntry(pos,a.anchor,fresh,true,null);
      if(!waiting.isEmpty())a.handler.postDelayed(retryApply,300);
      return;
     }

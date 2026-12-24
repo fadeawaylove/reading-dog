@@ -29,128 +29,49 @@ public final class CommentPrefetchChecks extends Instrumentation {
   library.add(new Book(new JSONObject().put("book_id",BOOK).put("book_name","Offline comment fixture").put("author","Test")));directory=new JSONArray().put(new JSONObject().put("id",CHAPTER).put("title","一")).put(new JSONObject().put("id",NEXT).put("title","二"));library.directory(BOOK,directory);library.chapter(BOOK,CHAPTER,body);library.chapter(BOOK,NEXT,nextBody);library.progress(BOOK,CHAPTER,0,0,2,"一");
   CommentStore cache=new CommentStore(c);for(JSONObject value:new JSONObject[]{body,nextBody}){cache.put(ParagraphCommentApi.key("mapping",BOOK,value.getString("id"),"","",""),value);cache.put(ParagraphCommentApi.key("stats",BOOK,value.getString("id"),"v1","",""),value==body?new JSONObject():statistics);}cache.close();
   c.getSharedPreferences("page_metadata",0).edit().putString(BOOK,new JSONArray().put(new JSONObject().put("id",CHAPTER).put("word_count",body.getString("text").length())).put(new JSONObject().put("id",NEXT).put("word_count",nextBody.getString("text").length())).toString()).commit();
-  reader=(ReaderActivity)startActivitySync(new Intent(c,ReaderActivity.class).putExtra("book_id",BOOK).putExtra("book_name","Comments fixture").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));ui(()->{reader.directorySource=(b,f)->directory;reader.source=(b,ch)->library.chapter(b,ch);});ready();until(()->reader.comments.metadata!=null&&reader.comments.stats!=null,"cached mapping");comments=reader.comments;comments.worker.submit(()->{}).get(5,TimeUnit.SECONDS);ui(()->comments.cancelRetry());comments.api.remote=this::remote;SyncEngine engine=SyncEngine.get(c);engine.schedule(0);engine.worker.submit(()->{}).get(5,TimeUnit.SECONDS);
+  reader=(ReaderActivity)startActivitySync(new Intent(c,ReaderActivity.class).putExtra("book_id",BOOK).putExtra("book_name","Comments fixture").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));ui(()->{reader.directorySource=(b,f)->directory;reader.source=(b,ch)->library.chapter(b,ch);});ready();until(()->reader.comments.metadata!=null&&reader.comments.stats!=null,"cached mapping");comments=reader.comments;comments.worker.submit(()->{}).get(5,TimeUnit.SECONDS);comments.online=()->true;comments.api.remote=this::remote;SyncEngine engine=SyncEngine.get(c);engine.schedule(0);engine.worker.submit(()->{}).get(5,TimeUnit.SECONDS);
  }
- void recoverBubbles()throws Exception{
-  String map=ParagraphCommentApi.key("mapping",BOOK,CHAPTER,"","","");
-  String statsKey=ParagraphCommentApi.key("stats",BOOK,CHAPTER,"v1","","");
-  comments.api.cache.remove(map);comments.api.cache.remove(statsKey);
-  AtomicInteger metadataCalls=new AtomicInteger(),statsCalls=new AtomicInteger();
-  comments.api.remote=(method,request)->{
-   if(NEXT.equals(request.optString("chapter"))&&method.equals("comments/stats"))return statistics;
-   if(method.equals("comments/metadata")&&metadataCalls.incrementAndGet()==1)throw new IOException("temporary empty body");
-   if(method.equals("comments/stats")&&statsCalls.incrementAndGet()==1)throw new IOException("temporary empty stats");
-   return remote(method,request);
-  };
-  ui(()->{comments.snapshots.clear();comments.chapterCounts.clear();comments.retry();});
-  until(()->!comments.error.isEmpty(),"first mapping error");
-  ui(()->comments.networkRecovered());
-  until(()->statsCalls.get()>1&&comments.counts.size()==80&&reader.surface.frame.layout.commentParagraphs.size()==80,"automatic recovery after metadata and stats failures");
-  ok(metadataCalls.get()==2&&statsCalls.get()==2,"network recovery and timed retry restore bubbles without reopening chapter");
-  comments.api.remote=this::remote;
- }
- void everyPage()throws Exception{
+ void chapterBubbles()throws Exception{
   String key=ParagraphCommentApi.key("stats",BOOK,CHAPTER,"v1","","");
-  CommentStore cache=comments.api.cache;
-  cache.put(key,statistics);
-  AtomicInteger requests=new AtomicInteger();
-  CountDownLatch release=new CountDownLatch(1);
-  boolean stable=reader.settings.einkStable;
+  AtomicInteger requests=new AtomicInteger(),ahead=new AtomicInteger();
+  CountDownLatch slow=new CountDownLatch(1);
   comments.api.remote=(method,request)->{
-   if(NEXT.equals(request.optString("chapter"))&&method.equals("comments/stats"))return statistics;
    if(!method.equals("comments/stats"))return remote(method,request);
+   if(NEXT.equals(request.optString("chapter"))){ahead.incrementAndGet();return statistics;}
    int n=requests.incrementAndGet();
-   if(n==1)release.await(10,TimeUnit.SECONDS);
-   if(n==2)throw new IOException("temporary offline");
-   return new JSONObject(statistics.toString()).put("0",80+n);
+   if(n==1)return new JSONObject().put("counts",new JSONObject()).put("verifying",true);
+   if(n==3)slow.await(9,TimeUnit.SECONDS);
+   return statistics;
   };
-  ui(()->{reader.settings.einkStable=true;callActivityOnPause(reader);callActivityOnResume(reader);});
-  until(()->requests.get()==1,"resume refresh despite fresh positive cache");
-  ok(Long.valueOf(80).equals(reader.surface.pages[1].counts.get(0))&&!reader.busy,"cached bubble stays visible while resume request is pending");
-  ui(()->{for(int i=0;i<3;i++){reader.commit(reader.adjacent(1));reader.commit(reader.adjacent(-1));}});
-  ok(reader.surface.frame.pageIndex==0&&!reader.busy&&requests.get()==1,"six rapid turns complete while the backend is blocked");
-  release.countDown();
-  until(()->Long.valueOf(81).equals(reader.surface.pages[1].counts.get(0)),"latest count rendered in stable mode");
-  ReaderSurface.Frame initial=reader.surface.frame;
-  int revision=reader.revision;
-  JSONObject partial=new JSONObject().put("0",81);
-  ui(()->{comments.setStats(partial);reader.commit(reader.adjacent(1));});
-  int middle=reader.anchor;String middleOp=version();
-  ui(()->{comments.setStats(new JSONObject());comments.setStats(statistics);});
-  comments.worker.submit(()->{}).get(5,TimeUnit.SECONDS);
-  ok(requests.get()==1,"same-chapter turns reuse one request");
-  ok(reader.surface.frame.layout==initial.layout&&reader.revision==revision&&!reader.busy,"removing and restoring slots never repaginates");
-  ok(middle>0&&reader.anchor==middle&&middleOp.equals(version()),"mid-chapter updates keep exact offset and sync operation");
-  ui(()->reader.open(reader.index,0));ready();
-  until(()->comments.pendingRetry!=null,"failed same-chapter reopen");
-  ok(requests.get()==2&&Long.valueOf(81).equals(comments.counts.get(0)),"failed reopen retains cache");
-  until(()->Long.valueOf(83).equals(comments.counts.get(0)),"retry after failed request");
-  ui(()->{reader.settings.einkStable=stable;reader.reflow();});ready();
-  comments.worker.enqueue(CommentExecutor.NEARBY,()->true,()->{}).get(5,TimeUnit.SECONDS);
-  ok(requests.get()==3,"repagination does not cause a refresh loop");
-  comments.api.remote=this::remote;
- }
- void stayOnPage()throws Exception{
-  AtomicInteger calls=new AtomicInteger();
-  boolean stable=reader.settings.einkStable;
-  JSONObject partial=new JSONObject(statistics.toString());partial.remove("0");
-  long[] time=new long[2];
-  comments.api.remote=(method,request)->{
-   if(NEXT.equals(request.optString("chapter"))&&method.equals("comments/stats"))return statistics;
-   if(!method.equals("comments/stats"))return remote(method,request);
-   if(!request.optBoolean("include_verification"))throw new AssertionError("missing verification flag");
-   int n=calls.incrementAndGet();
-   if(n<=2)time[n-1]=SystemClock.elapsedRealtime();
-   return new JSONObject().put("counts",n==1?partial:statistics).put("verifying",n==1||n==3||n==5||n==6||n==7);
-  };
-  ui(()->{reader.settings.einkStable=true;comments.retry();});
-  until(()->calls.get()==1&&!reader.busy&&comments.counts.size()==79&&!reader.surface.pages[1].counts.containsKey(0),"provisional bubbles");
-  int anchor=reader.anchor;String op=version();
-  until(()->calls.get()==2&&!reader.busy&&Long.valueOf(80).equals(reader.surface.pages[1].counts.get(0)),"idle bubble restored");
-  ok(time[1]-time[0]>=1900&&reader.surface.frame.pageIndex==0&&reader.anchor==anchor&&op.equals(version()),"idle follow-up after two seconds restores bubble and preserves progress");
-  ok(reader.surface.frame.layout.commentBubble(reader.surface.frame.layout.pages.get(0).fragments.get(0))!=null,"restored stable bubble is tappable");
-  String key=ParagraphCommentApi.key("stats",BOOK,CHAPTER,"v1","","");
-  ok(comments.api.cache.get(key).value.length()==80&&!comments.api.cache.get(key).value.has("verifying"),"only counts persisted");
-  ui(()->reader.commit(reader.adjacent(1)));
-  ok(calls.get()==2,"page turn did not refresh chapter statistics");
-  ui(()->comments.retry());
-  until(()->calls.get()==3,"explicit chapter refresh provisional");
-  comments.worker.submit(()->{}).get(5,TimeUnit.SECONDS);waitForIdleSync();
-  long generation=reader.surface.pages[1].generation;
-  int revision=reader.revision;
-  until(()->calls.get()==4,"unchanged verification");
-  Thread.sleep(250);
-  ok(reader.surface.pages[1].generation==generation&&reader.revision==revision,"identical verification does not redraw or reflow");
-  ui(()->reader.commit(reader.adjacent(-1)));
-  Thread.sleep(2200);
-  ok(calls.get()==4,"settled chapter stops requesting");
-  ui(()->comments.retry());
-  until(()->calls.get()==5,"provisional before pause");
-  Thread.sleep(150);
-  ui(()->callActivityOnPause(reader));
-  Thread.sleep(2300);
-  ok(calls.get()==5,"paused reader cancels pending verification");
-  ui(()->callActivityOnResume(reader));
-  until(()->calls.get()==8,"slow verification finishes without page turn");
-  ok(reader.anchor==anchor,"slow verification preserves anchor");
-  comments.api.remote=this::remote;
-  ui(()->reader.settings.einkStable=stable);
- }
- void lateBubbles()throws Exception{
-  boolean stable=reader.settings.einkStable;
-  int anchor=reader.anchor;
-  String progress=version();
-  ReaderSurface.Frame before=reader.surface.frame;int revision=reader.revision;
-  ok(reader.surface.frame.layout.commentParagraphs.isEmpty(),"first layout has no bubbles");
-  comments.api.cache.put(ParagraphCommentApi.key("stats",BOOK,CHAPTER,"v1","",""),statistics);
-  ui(()->{reader.settings.einkStable=true;comments.setStats(statistics);});ready();
-  ok(reader.surface.frame==before&&reader.revision==revision&&!reader.busy,"late stats keep the displayed frame");
-  ok(reader.surface.pages[1].counts.isEmpty(),"late bubbles wait for the next chapter entry");
-  ok(reader.anchor==anchor&&progress.equals(version()),"first page position and progress stay unchanged");
-  ui(()->{reader.settings.einkStable=stable;reader.open(reader.index,anchor);});ready();
-  until(()->reader.surface.frame.layout.commentParagraphs.size()==80&&reader.surface.pages[1].counts.containsKey(0),"reopen uses cached bubble slots");
+  ok(comments.counts.isEmpty()&&comments.current!=null,"confirmed empty chapter is cached");
+  ui(()->reader.open(0,0));ready();
+  ok(requests.get()==0&&ahead.get()==0,"fresh zero skips network and first page does not prefetch");
+  comments.api.cache.getWritableDatabase().execSQL("UPDATE cache SET updated=1 WHERE k LIKE 'stats-v2:%'");
+  ui(()->{comments.snapshots.clear();reader.open(0,0);});ready();
+  ok(requests.get()==2&&comments.counts.size()==80,"expired cache waits for confirmed counts before opening");
   ReaderPaginator layout=reader.surface.frame.layout;
-  ok(layout.commentBubble(layout.pages.get(0).fragments.get(0))!=null,"prepared bubbles have hit targets");
+  ui(()->{reader.commit(reader.adjacent(1));reader.commit(reader.adjacent(-1));comments.networkRecovered();});
+  ok(reader.surface.frame.layout==layout&&requests.get()==2&&ahead.get()==0,"turning and network recovery never refresh the reading chapter");
+  int last=layout.pages.size()-1;
+  ui(()->reader.commit(new ReaderSurface.Frame(CHAPTER,"一",0,2,layout,last-1)));
+  until(()->ahead.get()==1&&reader.layouts.get(1)!=null&&!reader.layouts.get(1).commentParagraphs.isEmpty(),"next chapter prepared near end");
+  ui(()->reader.commit(reader.adjacent(1)));
+  until(()->reader.adjacent(1)!=null,"chapter boundary ready");
+  ui(()->reader.commit(reader.adjacent(1)));ready();
+  ok(ahead.get()==1&&reader.index==1&&comments.counts.size()==80,"entry reuses prefetch");
+  comments.api.cache.getWritableDatabase().execSQL("UPDATE cache SET updated=1 WHERE k=?",new Object[]{key});
+  long start=SystemClock.elapsedRealtime();
+  ui(()->{comments.snapshots.remove(CHAPTER);reader.needChapter(-1);});ready();
+  long elapsed=SystemClock.elapsedRealtime()-start;
+  ok(reader.index==0&&elapsed>=4900&&elapsed<8000&&comments.counts.isEmpty(),"backwards entry times out with no stale bubbles");
+  int anchor=reader.anchor;String op=version();ReaderSurface.Frame before=reader.surface.frame;
+  slow.countDown();comments.worker.submit(()->{}).get(5,TimeUnit.SECONDS);waitForIdleSync();
+  ok(comments.counts.isEmpty()&&reader.surface.frame==before&&reader.anchor==anchor&&op.equals(version()),"late response cannot change current frame or progress");
+  ui(()->{callActivityOnPause(reader);callActivityOnResume(reader);});ready();
+  ok(requests.get()==4&&comments.counts.size()==80&&reader.anchor==anchor,"resume fetches missing snapshot at same position");
+  ui(()->reader.open(0,0));ready();
+  ok(requests.get()==4,"reopening within five minutes reuses confirmed counts");
+  comments.api.remote=this::remote;
  }
  void pageAhead()throws Exception{
   ui(()->{reader.settings.commentPrefetch=true;reader.settings.save();});hold("0","c2");ui(()->comments.open(0));until(()->comments.displayed.size()==20&&count("0","c2")==1,"second page prefetch without scroll");
@@ -170,7 +91,7 @@ public final class CommentPrefetchChecks extends Instrumentation {
  void lateAndVersion()throws Exception{
   hold("2","");ui(()->comments.open(body.optJSONArray("paragraph_meta").optJSONObject(2).optInt("start")));ok(entered.get("2|").await(5,TimeUnit.SECONDS),"late request started");ui(()->comments.open(body.optJSONArray("paragraph_meta").optJSONObject(3).optInt("start")));release("2","");until(()->!comments.displayed.isEmpty()&&comments.paraId.equals("3"),"new paragraph receives own rows");ok(comments.displayed.get(0).optString("id").startsWith("3-"),"late old paragraph result cannot mutate new panel");
   CommentPages.Scope old=new CommentPages.Scope(BOOK,CHAPTER,"v1","2",body.getJSONArray("paragraph_meta").getJSONObject(2).getString("text"));ok(comments.cache().cached(old,"")!=null,"still valid late response is retained in its own cache");
-  JSONObject changed=new JSONObject(body.toString()).put("item_version","v2");ui(()->{comments.metadataChanged(changed);comments.setStats(statistics);});ok(comments.layer==null,"body version change closes obsolete pagination context");ui(()->comments.open(body.optJSONArray("paragraph_meta").optJSONObject(3).optInt("start")));until(()->!comments.displayed.isEmpty(),"new version first page");ok(comments.panelVersion.equals("v2")&&count("3","")>=2,"new version cannot consume old-version page cache");ui(()->{comments.dismiss();comments.metadataChanged(body);comments.setStats(statistics);});
+  JSONObject changed=new JSONObject(body.toString()).put("item_version","v2");ui(()->{comments.metadataChanged(changed);});ok(comments.layer==null,"body version change closes obsolete pagination context");ui(()->comments.open(body.optJSONArray("paragraph_meta").optJSONObject(3).optInt("start")));until(()->!comments.displayed.isEmpty(),"new version first page");ok(comments.panelVersion.equals("v2")&&count("3","")>=2,"new version cannot consume old-version page cache");ui(()->{comments.dismiss();comments.metadataChanged(body);});
  }
  void nearby()throws Exception{
   ui(()->{reader.settings.commentPrefetch=false;reader.settings.save();comments.contentPrefetchChanged();});comments.worker.submit(()->{}).get(5,TimeUnit.SECONDS);calls.clear();comments.api.cache.getWritableDatabase().execSQL("DELETE FROM cache WHERE k LIKE 'page-v2:%'");
@@ -181,7 +102,18 @@ public final class CommentPrefetchChecks extends Instrumentation {
   CommentPages.Scope nextScope=new CommentPages.Scope(BOOK,NEXT,"v1","0",nextBody.getJSONArray("paragraph_meta").getJSONObject(0).getString("text"));until(()->comments.cache().cached(nextScope,"")!=null,"near end prefetches next chapter beginning");CommentPages.Scope fourth=new CommentPages.Scope(BOOK,NEXT,"v1","3",nextBody.getJSONArray("paragraph_meta").getJSONObject(3).getString("text"));ok(comments.cache().cached(fourth,"")==null,"next chapter opening prefetch is bounded to three commented paragraphs");ui(()->{reader.surface.setFrame(original);comments.nearby();});
   ui(()->{reader.settings.commentPrefetch=false;reader.settings.save();comments.contentPrefetchChanged();});comments.worker.submit(()->{}).get(5,TimeUnit.SECONDS);int requests=calls.values().stream().mapToInt(AtomicInteger::get).sum();ui(()->comments.nearby());Thread.sleep(100);ok(calls.values().stream().mapToInt(AtomicInteger::get).sum()==requests,"opt-out stops queued nearby work and starts no new prefetch");ui(()->comments.open(0));until(()->!comments.displayed.isEmpty(),"manual cached comments while opt out");ok(comments.displayed.size()==20,"opt-out preserves active viewing and existing cache");ui(()->comments.dismiss());ok(maxActive==1,"all background/comment content requests use a single network lane");
  }
- void revalidate()throws Exception{invalidVersion=true;backendVersion="v2";ui(()->comments.open(body.optJSONArray("paragraph_meta").optJSONObject(70).optInt("start")));until(()->comments.mappingStale,"server rejects old-version next page");ok(comments.layer!=null&&comments.displayed.size()==20,"version failure stops prefetch but preserves already displayed comments");String cursor=comments.cursor;ui(()->comments.load(false));ok(comments.cursor.equals(cursor)&&comments.footer.getText().toString().contains("重新验证"),"invalid version cannot advance old pagination and exposes revalidation");invalidVersion=false;ui(()->comments.footer.performClick());until(()->comments.metadata!=null&&comments.version.equals("v2"),"mapping revalidated after server version change");ok(validations.get()>0,"revalidation invalidates old mapping cache and requests current mapping");ui(()->comments.open(body.optJSONArray("paragraph_meta").optJSONObject(70).optInt("start")));until(()->!comments.displayed.isEmpty(),"new-version comments reopened");ok(comments.panelVersion.equals("v2"),"reopened panel uses only current version cache keys");ui(()->comments.dismiss());}
+ void revalidate()throws Exception{
+  invalidVersion=true;
+  ui(()->comments.open(body.optJSONArray("paragraph_meta").optJSONObject(70).optInt("start")));
+  until(()->comments.mappingStale,"server rejects obsolete next page");
+  ok(comments.layer!=null&&comments.displayed.size()==20,"obsolete mapping cannot append rows");
+  invalidVersion=false;
+  int before=validations.get();
+  ui(()->comments.footer.performClick());
+  ok(comments.mappingStale&&before==validations.get(),"revalidation waits until entry");
+  ui(()->reader.open(0,0));ready();
+  ok(!comments.mappingStale&&validations.get()>before,"entry validates invalidated mapping");
+ }
  static final class Isolated extends ContextWrapper{final File folder;Isolated(Context c){super(c);folder=new File(c.getCacheDir(),"comments-"+System.nanoTime());folder.mkdirs();}public Context getApplicationContext(){return this;}public File getDatabasePath(String name){return new File(folder,name);}public SQLiteDatabase openOrCreateDatabase(String name,int mode,SQLiteDatabase.CursorFactory factory){return SQLiteDatabase.openOrCreateDatabase(getDatabasePath(name),factory);}public SQLiteDatabase openOrCreateDatabase(String name,int mode,SQLiteDatabase.CursorFactory factory,android.database.DatabaseErrorHandler handler){return SQLiteDatabase.openOrCreateDatabase(getDatabasePath(name).getPath(),factory,handler);}}
  void cacheLimit()throws Exception{CommentStore cache=new CommentStore(new Isolated(getTargetContext()));try{char[] chars=new char[1024*1024];Arrays.fill(chars,'x');JSONObject blob=new JSONObject().put("text",new String(chars));for(int i=0;i<29;i++)cache.put("page-"+i,blob);ok(cache.get("page-0")!=null&&cache.get("page-1")!=null&&cache.get("page-28")!=null,"text cache retains 29 MiB under new 30 MiB limit");cache.getWritableDatabase().execSQL("UPDATE cache SET used=1000+CAST(SUBSTR(k,6) AS INTEGER)");cache.get("page-0");cache.put("page-29",blob);ok(cache.get("page-0")!=null&&cache.get("page-1")==null&&cache.get("page-28")!=null&&cache.get("page-29")!=null,"30 MiB cache evicts least recently used payload independently of image cache");try(Cursor c=cache.getReadableDatabase().rawQuery("SELECT SUM(bytes) FROM cache",null)){ok(c.moveToFirst()&&c.getLong(0)<=30L*1024*1024,"logical text cache payload stays within 30 MiB");}}finally{cache.close();}}
  void queueAndFailure()throws Exception{
@@ -198,5 +130,5 @@ public final class CommentPrefetchChecks extends Instrumentation {
   }finally{live.set(false);if(NetworkWork.readingRequests.get()>0)NetworkWork.readingRequests.decrementAndGet();queue.shutdownNow();api.cache.close();store.close();}
  }
  void cleanup(){try{for(CountDownLatch latch:held.values())latch.countDown();if(reader!=null)ui(()->reader.finish());if(library!=null){SQLiteDatabase db=library.getWritableDatabase();db.beginTransaction();try{for(String table:new String[]{"books","progress","directories","chapters","bookmarks","library_updates","sync_state","sync_outbox","sync_deferred"})db.delete(table,(table.equals("books")?"id":"book")+"=?",new String[]{BOOK});db.setTransactionSuccessful();}finally{db.endTransaction();}library.close();}SyncEngine.activeBook="";}catch(Exception ignored){}}
- public void onStart(){SyncEngine engine=SyncEngine.get(getTargetContext());SyncEngine.Remote original=engine.remote;engine.remote=(path,body)->{if(path.endsWith("time"))return new JSONObject().put("server_time",System.currentTimeMillis());JSONArray ack=new JSONArray();for(int i=0;i<body.getJSONArray("operations").length();i++)ack.put(body.getJSONArray("operations").getJSONObject(i).getString("id"));return new JSONObject().put("ack",ack).put("changes",new JSONArray()).put("cursor",0).put("more",false);};Throwable failure=null;try{if(!Build.MODEL.contains("sdk"))throw new AssertionError("isolated emulator only");setup();lateBubbles();recoverBubbles();everyPage();stayOnPage();int anchor=reader.anchor;String op=version();pageAhead();shortList();staleOffline();lateAndVersion();revalidate();nearby();ok(reader.anchor==anchor&&op.equals(version()),"all comment caching leaves chapter/character anchor and synchronized progress untouched");queueAndFailure();cacheLimit();}catch(Throwable e){failure=e;}finally{cleanup();engine.remote=original;}Bundle b=new Bundle();b.putString("stream",failure==null?"PASS "+checks+" comment prefetch checks":"FAIL "+android.util.Log.getStackTraceString(failure));finish(failure==null?0:1,b);}
+ public void onStart(){SyncEngine engine=SyncEngine.get(getTargetContext());SyncEngine.Remote original=engine.remote;engine.remote=(path,body)->{if(path.endsWith("time"))return new JSONObject().put("server_time",System.currentTimeMillis());JSONArray ack=new JSONArray();for(int i=0;i<body.getJSONArray("operations").length();i++)ack.put(body.getJSONArray("operations").getJSONObject(i).getString("id"));return new JSONObject().put("ack",ack).put("changes",new JSONArray()).put("cursor",0).put("more",false);};Throwable failure=null;try{if(!Build.MODEL.contains("sdk"))throw new AssertionError("isolated emulator only");setup();chapterBubbles();int anchor=reader.anchor;String op=version();pageAhead();shortList();staleOffline();lateAndVersion();revalidate();nearby();ok(reader.anchor==anchor&&op.equals(version()),"all comment caching leaves chapter/character anchor and synchronized progress untouched");queueAndFailure();cacheLimit();}catch(Throwable e){failure=e;}finally{cleanup();engine.remote=original;}Bundle b=new Bundle();b.putString("stream",failure==null?"PASS "+checks+" comment prefetch checks":"FAIL "+android.util.Log.getStackTraceString(failure));finish(failure==null?0:1,b);}
 }

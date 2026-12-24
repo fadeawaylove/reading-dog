@@ -7,9 +7,10 @@ public final class ReadingControlsChecks extends DeviceChecks {
   launchMain();reader=(ReaderActivity)startActivitySync(new Intent(getTargetContext(),ReaderActivity.class).putExtra("book_id",BOOK).putExtra("chapter_index",0).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));ready();
   ui(()->{reader.settings.comments=true;reader.settings.save();reader.comments.retry();});
   waitFor(()->reader.layouts.containsKey(1),30,"next chapter layout");
+  page(reader.surface.frame.layout.pages.size()-1);
   waitFor(()->!reader.commentCounts(reader.chapterId(1)).isEmpty()&&reader.layouts.containsKey(1)&&!reader.layouts.get(1).commentParagraphs.isEmpty(),25,"prefetched next chapter counts before entering");
   assertTrue(!reader.layouts.get(1).commentParagraphs.isEmpty(),"next chapter first layout includes bubbles");
-  record("next_chapter_bubbles_before_entry",true);
+  record("next_chapter_bubbles_before_entry",true);page(0);
  }
 
  void cacheAndMigration()throws Exception{
@@ -40,7 +41,7 @@ public final class ReadingControlsChecks extends DeviceChecks {
   ui(()->reader.busy=true);key(KeyEvent.KEYCODE_VOLUME_DOWN);ui(()->reader.busy=false);assertTrue(reader.surface.frame.pageIndex==once,"busy key not queued");record("volume_repeat_and_busy_guards",true);
   ui(()->reader.showSettings());assertTrue(!reader.volumeReading(),"settings uses volume");key(KeyEvent.KEYCODE_VOLUME_DOWN);assertTrue(reader.surface.frame.pageIndex==once,"settings does not flip");SystemClock.sleep(3500);shot("settings-controls");
   Switch toggle=(Switch)findDescription(reader.panel,"音量键翻页：减号下一页，加号上一页");assertTrue(toggle!=null,"volume switch");ui(()->toggle.setChecked(false));assertTrue(!new ReaderSettings(getTargetContext()).volumeKeys,"volume choice saved");ui(()->reader.hideOverlays());key(KeyEvent.KEYCODE_VOLUME_DOWN);assertTrue(reader.surface.frame.pageIndex==once,"disabled no flip");ui(()->{reader.settings.volumeKeys=true;reader.settings.save();});record("volume_settings_toggle_and_system_fallback",true);
-  ui(()->reader.open(0,0));ready();waitFor(()->reader.layouts.containsKey(1)&&!reader.layouts.get(1).commentParagraphs.isEmpty(),30,"warm target with bubbles");
+  ui(()->reader.open(0,0));ready();page(reader.surface.frame.layout.pages.size()-1);waitFor(()->reader.layouts.containsKey(1)&&!reader.layouts.get(1).commentParagraphs.isEmpty(),30,"warm target with bubbles");
   page(reader.surface.frame.layout.pages.size()-1);key(KeyEvent.KEYCODE_VOLUME_DOWN);waitFor(()->!reader.surface.animating()&&reader.index==1,8,"volume crosses forward");assertTrue(!reader.surface.frame.layout.commentParagraphs.isEmpty(),"first entered frame contains comment bubbles");assertTrue(reader.comments.metadata!=null,"cached target mapping available immediately");shot("prefetched-chapter-first-page");
   key(KeyEvent.KEYCODE_VOLUME_UP);waitFor(()->!reader.surface.animating()&&reader.index==0,8,"volume crosses backward");record("volume_cross_chapter_and_first_frame_bubbles",true);
  }
@@ -61,7 +62,7 @@ public final class ReadingControlsChecks extends DeviceChecks {
   ui(()->{reader.comments.dismiss();reader.settings.night=true;reader.settings.save();reader.comments.open(para.optInt("start"));});waitFor(()->!reader.comments.loading&&!reader.comments.displayed.isEmpty(),15,"night comments");shot("comments-time-night");ui(()->{reader.comments.dismiss();reader.settings.night=false;reader.settings.save();});record("legacy_time_refresh_and_day_night_rows",true);
   waitFor(()->{for(int n=1;n<=5;n++)if(reader.comments.snapshots.get(reader.chapterId(n))==null)return false;return true;},90,"all five chapters warmed");record("next_five_mappings_and_counts_warmed",true);
   ui(()->{reader.open(2,0);reader.open(4,0);reader.open(1,0);});ready();waitFor(()->reader.comments.metadata!=null&&reader.comments.chapterId.equals(reader.chapterId(1)),15,"rapid jump mapping");assertTrue(reader.comments.metadata.optString("id").equals(reader.chapterId(1)),"old callbacks do not replace target");record("rapid_chapter_switch_mapping_isolation",true);
-  ui(()->{reader.settings.comments=false;reader.comments.retry();reader.settingChanged();});ready();assertTrue(reader.comments.warmWindow.isEmpty()&&reader.comments.warmer.getQueue().isEmpty(),"disabled cancels warming");record("disabled_comments_stop_prefetch",true);
+  ui(()->{reader.settings.comments=false;reader.comments.retry();reader.settingChanged();});ready();assertTrue(reader.comments.attempt==null&&reader.comments.current==null,"disabled cancels warming");record("disabled_comments_stop_prefetch",true);
  }
  void spacingRange()throws Exception{tightSpacing();}
  void tightSpacing()throws Exception{

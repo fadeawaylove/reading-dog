@@ -28,7 +28,7 @@ public class MainActivity extends Activity {
     getWindow().setStatusBarColor(HOME_PAPER);getWindow().setNavigationBarColor(HOME_PAPER);
     getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR|(Build.VERSION.SDK_INT>=26?View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR:0));
     getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
-    shelfRefresher=new ShelfRefresher(library,book->{Exception problem=null;try{api.directory(book.id,true);}catch(Exception e){problem=e;}try{api.detail(book.id);}catch(Exception e){if(problem==null)problem=e;}if(problem!=null)throw problem;});buildHome();
+    shelfRefresher=new ShelfRefresher(library);buildHome();
     if(state!=null){String saved=state.getString("query","");input.setText(saved);if(state.getBoolean("searching",false)&&!saved.isEmpty())submit();}
   }
   final Runnable syncChanged=()->{if(list!=null&&!isFinishing()&&!isDestroyed())render();};
@@ -49,7 +49,7 @@ public class MainActivity extends Activity {
     input.addTextChangedListener(new TextWatcher(){public void beforeTextChanged(CharSequence text,int start,int count,int after){}public void afterTextChanged(Editable text){}public void onTextChanged(CharSequence text,int start,int before,int count){clear.setVisibility(text.length()==0?View.GONE:View.VISIBLE);if(searching&&!text.toString().trim().equals(query)){generation++;loading=false;searching=false;more=false;results.clear();error="";query="";render();}}});
     searchBlock.addView(bar);View rule=new View(this);rule.setBackgroundColor(HOME_RULE);searchBlock.addView(rule,new LinearLayout.LayoutParams(-1,d(1)));root.addView(searchBlock);
     scroll=new RefreshScrollView(this,new RefreshScrollView.Host(){
-      public boolean enabled(){return !searching&&!shelfRefreshing&&!library.books(true).isEmpty();}
+      public boolean enabled(){return !searching&&!manualRefresh&&!library.books(true).isEmpty();}
       public void distance(float distance){if(refreshStatus!=null)refreshStatus.setText(distance>=72?"松开刷新":"下拉刷新");}
       public void released(boolean refresh){if(refresh)refreshShelf(true);else updateRefreshStatus();}
     });
@@ -59,11 +59,55 @@ public class MainActivity extends Activity {
   }
   void updateRefreshStatus(){
     if(refreshStatus==null)return;
-    refreshStatus.setText(shelfRefreshing?"更新中…":shelfRefreshMessage.isEmpty()?"刷新 ↻":shelfRefreshMessage);
-    refreshStatus.setEnabled(!shelfRefreshing);
-    refreshStatus.setContentDescription(shelfRefreshing?"正在更新书架":shelfRefreshMessage.isEmpty()?"刷新书架":shelfRefreshMessage+"，点击重新刷新");
+    refreshStatus.setText(manualRefresh?"更新中…":shelfRefreshMessage.isEmpty()?"刷新 ↻":shelfRefreshMessage);
+    refreshStatus.setEnabled(!manualRefresh);
+    refreshStatus.setContentDescription(manualRefresh?"正在更新书架":shelfRefreshMessage.isEmpty()?"刷新书架":shelfRefreshMessage+"，点击重新刷新");
   }
-  void refreshShelf(boolean force){if(force)SyncEngine.schedule(this,0);if(shelfRefresher==null||shelfRefreshing)return;shelfRefreshMessage="";final int refreshToken=++refreshGeneration;boolean started=shelfRefresher.refresh(force,new ShelfRefresher.Listener(){public void changed(){if(!isDestroyed()&&!isFinishing())render();}public void complete(int updated,int failed){if(isDestroyed()||isFinishing())return;shelfRefreshing=false;shelfRefreshMessage=failed>0?failed+" 本失败 · 重试":"已更新";render();if(failed==0)list.postDelayed(()->{if(!isDestroyed()&&!shelfRefreshing&&refreshToken==refreshGeneration){shelfRefreshMessage="";updateRefreshStatus();}},2500);}});shelfRefreshing=started;updateRefreshStatus();}
+  boolean manualRefresh,queuedManual;
+  TextView resumeMetadata,resumeTitle;
+  String resumeId="";
+  void refreshBook(String id){
+    if(searching||isDestroyed()||isFinishing())return;
+    View old=list.findViewWithTag("shelf:"+id);
+    Book book=library.book(id);
+    if(old==null||book==null)return;
+    int index=list.indexOfChild(old);
+    list.removeViewAt(index);
+    list.addView(libraryRow(book),index);
+    if(id.equals(resumeId)){
+      JSONObject position=library.progress(id);
+      if(position!=null){
+        resumeTitle.setText(book.title);
+        resumeMetadata.setText(position.optString("title")+" · "+compactProgress(book,position));
+      }
+    }
+  }
+  void refreshShelf(boolean force){
+    if(shelfRefresher==null)return;
+    if(shelfRefreshing){
+      if(force&&!manualRefresh){queuedManual=true;manualRefresh=true;updateRefreshStatus();}
+      return;
+    }
+    if(force)SyncEngine.schedule(this,0);
+    shelfRefreshMessage="";
+    final int token=++refreshGeneration;
+    shelfRefreshing=shelfRefresher.refresh(force,new ShelfRefresher.Listener(){
+      public void changed(String id){refreshBook(id);}
+      public void complete(int updated,int failed){
+        if(isDestroyed()||isFinishing())return;
+        manualRefresh=shelfRefreshing=false;
+        if(queuedManual){queuedManual=false;refreshShelf(true);return;}
+        if(!force)return;
+        shelfRefreshMessage=failed>0?failed+" 本失败 · 重试":"已更新";
+        updateRefreshStatus();
+        if(failed==0)list.postDelayed(()->{
+          if(!isDestroyed()&&token==refreshGeneration){shelfRefreshMessage="";updateRefreshStatus();}
+        },2500);
+      }
+    });
+    manualRefresh=force&&shelfRefreshing;
+    updateRefreshStatus();
+  }
   void addProgress(LinearLayout parent,Book book,JSONObject position){LinearLayout line=row(this);TextView progress=bodyLabel(progressLabel(book,position),14,HOME_MUTED);line.addView(progress,new LinearLayout.LayoutParams(0,-2,1));parent.addView(line);LinearLayout updates=row(this);addUpdateBadge(updates,book,position);if(updates.getChildCount()>0){gap(parent,6);parent.addView(updates);}}
   void addUpdateBadge(LinearLayout parent,Book book,JSONObject position){int count=library.catalogStatus(book,position).newChapters;if(count<=0)return;TextView badge=bodyLabel("有新章 · "+count,14,HOME_INK);badge.setPadding(d(7),d(3),d(7),d(3));badge.setBackground(bg(this,0xffe4e9dd,5));badge.setContentDescription(book.title+"，新增 "+count+" 章");parent.addView(badge);}
   void hideKeyboard(){((InputMethodManager)getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(input.getWindowToken(),0);input.clearFocus();}
@@ -79,7 +123,7 @@ public class MainActivity extends Activity {
   void divider(LinearLayout parent){View line=new View(this);line.setBackgroundColor(HOME_RULE);parent.addView(line,new LinearLayout.LayoutParams(-1,d(1)));}
   TextView bodyLabel(String text,float size,int color){return PaperUi.text(this,text,size,color);}
   TextView homeButton(String label,Runnable action){TextView t=button(this,label,action);t.setTextSize(16);return t;}
-  void render(){if(list==null)return;refreshStatus=null;int y=scroll.getScrollY();list.removeAllViews();if(searching)renderResults();else renderLibrary();updateRefreshStatus();scroll.post(()->{if(!isDestroyed())scroll.scrollTo(0,y);});}
+  void render(){if(list==null)return;refreshStatus=null;resumeId="";resumeMetadata=resumeTitle=null;int y=scroll.getScrollY();list.removeAllViews();if(searching)renderResults();else renderLibrary();updateRefreshStatus();scroll.post(()->{if(!isDestroyed())scroll.scrollTo(0,y);});}
 
   void renderLibrary(){
     List<Book> books=library.books(true);
@@ -92,7 +136,9 @@ public class MainActivity extends Activity {
       LinearLayout copy=col(this);LinearLayout.LayoutParams cp=new LinearLayout.LayoutParams(0,-2,1);cp.leftMargin=d(10);resume.addView(copy,cp);
       LinearLayout titleLine=row(this);TextView label=bodyLabel("继续读",12,0xff445e3c);titleLine.addView(label);
       TextView title=compactTitle(book.title);LinearLayout.LayoutParams tp=new LinearLayout.LayoutParams(0,-2,1);tp.leftMargin=d(8);titleLine.addView(title,tp);copy.addView(titleLine);
-      gap(copy,3);copy.addView(compactMetadata(position.optString("title")+" · "+compactProgress(book,position)));
+      resumeId=book.id;resumeTitle=title;
+      resumeMetadata=compactMetadata(position.optString("title")+" · "+compactProgress(book,position));
+      gap(copy,3);copy.addView(resumeMetadata);
       resume.addView(icon(this,"下一页",0xff445e3c,24,null));
       resume.setOnClickListener(v->read(book));resume.setContentDescription("继续阅读："+book.title+"，"+position.optString("title"));
       list.addView(resume,new LinearLayout.LayoutParams(-1,-2));gap(list,4);
@@ -127,7 +173,7 @@ public class MainActivity extends Activity {
     return status.total>0?Math.min(current,status.total)+" / "+status.total+" 章":"第 "+current+" 章";
   }
   View libraryRow(Book book){
-    LinearLayout wrapper=col(this);divider(wrapper);
+    LinearLayout wrapper=col(this);wrapper.setTag("shelf:"+book.id);divider(wrapper);
     LinearLayout row=row(this);row.setPadding(0,d(8),0,d(8));row.setMinimumHeight(d(63));row.addView(cover(this,book,32));
     LinearLayout copy=col(this);LinearLayout.LayoutParams info=new LinearLayout.LayoutParams(0,-2,1);info.leftMargin=d(12);row.addView(copy,info);
     LinearLayout titleLine=row(this);titleLine.addView(compactTitle(book.title),new LinearLayout.LayoutParams(0,-2,1));
