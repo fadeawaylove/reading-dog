@@ -15,8 +15,7 @@ final class ShelfRefresher implements AutoCloseable {
  final LocalLibrary library;
  final Batch batch;
  final ExecutorService worker=Executors.newSingleThreadExecutor();
- // Only large directory downloads and local writes use these workers.
- final ExecutorService catalogs=Executors.newFixedThreadPool(2);
+ final ShelfCatalogs catalogs=new ShelfCatalogs();
  volatile boolean closed;
  boolean running;
 
@@ -55,17 +54,21 @@ final class ShelfRefresher implements AutoCloseable {
  }
  boolean apply(Book book,JSONObject info,long checked,boolean full,SharedPreferences details,long now)throws Exception{
    String id=book.id;
-   if(library.checkedAt(id)!=checked)return false;
-   JSONArray local=library.directory(id);
-   JSONArray fresh=null;
-   if(ShelfPolicy.needsDirectory(local,info)||checked==0){
-    NovelApi.id(id);
-    fresh=BackendClient.get(library.context,"/api/v1/books/"+id+"/directory?force=true").getJSONArray("items");
-    if(fresh.length()==0)throw new IOException();
-   }
+   if(closed||library.checkedAt(id)!=checked)return false;
+   boolean download=checked==0||catalogs.parse(()->ShelfPolicy.needsDirectory(library.directory(id),info));
+   if(closed||library.checkedAt(id)!=checked)return false;
+   if(!download)return save(book,info,checked,full,details,now,null);
+   NovelApi.id(id);
+   HttpURLConnection connection=BackendClient.open(library.context,BackendClient.ORIGIN+"/api/v1/shelf/directory/"+id);
+   return catalogs.download(library.context.getCacheDir(),id,connection,
+     items->save(book,info,checked,full,details,now,items));
+ }
+ boolean save(Book book,JSONObject info,long checked,boolean full,SharedPreferences details,long now,JSONArray fresh)throws Exception{
+   String id=book.id;
    synchronized(library){
     Book current=library.book(id);
     if(closed||current==null||library.checkedAt(id)!=checked)return false;
+    JSONArray local=fresh==null?null:library.directory(id);
     boolean changed=fresh!=null&&(local==null||!fresh.toString().equals(local.toString()));
     if(changed||checked==0)library.directory(id,fresh);
     else library.markChecked(id);
@@ -115,5 +118,5 @@ final class ShelfRefresher implements AutoCloseable {
    if(!closed)NovelApi.MAIN.post(()->{if(!closed)listener.complete(ok,work.size()-ok);});
   }
  }
- public synchronized void close(){closed=true;worker.shutdownNow();catalogs.shutdownNow();}
+ public synchronized void close(){closed=true;worker.shutdownNow();catalogs.close();}
 }

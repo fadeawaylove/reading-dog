@@ -42,7 +42,12 @@ public final class Server {
     ScheduledExecutorService backups=Executors.newSingleThreadScheduledExecutor();backups.scheduleWithFixedDelay(()->{try{Path folder=server.data.resolve("backups");Files.createDirectories(folder);Path file=folder.resolve("library-"+LocalDate.now(ZoneOffset.UTC)+".db");if(!Files.exists(file))server.sync.backup(file);try(var files=Files.list(folder)){List<Path> sorted=files.sorted(Comparator.reverseOrder()).toList();for(int i=7;i<sorted.size();i++)Files.deleteIfExists(sorted.get(i));}}catch(Exception e){System.err.println("backup failed: "+e.getClass().getSimpleName());}},60,86400,TimeUnit.SECONDS);
     Runtime.getRuntime().addShutdownHook(new Thread(()->{http.stop(3);streams.shutdownNow();backups.shutdown();try{server.sync.close();}catch(Exception ignored){}}));System.out.println("Reading Dog backend ready");
   }
+  // Keep slow response sockets off the parsers and normal reading workers.
+  private final ExecutorService catalogResponses=Executors.newCachedThreadPool(r->{
+    Thread t=new Thread(r,"catalog-response");t.setDaemon(true);return t;
+  });
   void handle(HttpExchange x)throws IOException{
+    boolean deferred=false;
     String path=x.getRequestURI().getPath();
     try{
       if(path.equals("/health")&&x.getRequestMethod().equals("GET")){json(x,200,new JSONObject().put("status","ok"));return;}
@@ -69,6 +74,19 @@ public final class Server {
       String auth=x.getRequestHeaders().getFirst("Authorization");byte[] supplied=(auth!=null&&auth.startsWith("Bearer ")?auth.substring(7):"").getBytes(java.nio.charset.StandardCharsets.UTF_8);
       if(!MessageDigest.isEqual(token,supplied)){json(x,401,new JSONObject().put("error","需要有效的应用凭据"));return;}
       if(x.getRequestMethod().equals("GET")){
+        Matcher catalog=Pattern.compile("^/api/v1/shelf/directory/([0-9]+)$").matcher(path);
+        if(catalog.matches()){
+          ShelfBatch.directory(novel,catalog.group(1)).whenCompleteAsync((result,error)->{
+            try{
+              if(error==null)json(x,200,result);
+              else json(x,502,new JSONObject().put("error","目录加载失败"));
+            }catch(IOException disconnected){
+              // The phone disconnected before delivery.
+            }finally{x.close();}
+          },catalogResponses);
+          deferred=true;
+          return;
+        }
         if(path.equals("/api/v1/search")){Map<String,String> q=query(x.getRequestURI().getRawQuery());String keyword=q.getOrDefault("keyword","").trim();int offset=Integer.parseInt(q.getOrDefault("offset","0"));NovelApi.SearchPage page=novel.search(keyword,offset,q.getOrDefault("search_id",""),q.getOrDefault("passback","0"));JSONArray books=new JSONArray();for(Book b:page.books)books.put(publicJson(b.raw));json(x,200,new JSONObject().put("books",books).put("more",page.more).put("next",page.next).put("search_id",page.searchId).put("passback",page.passback));return;}
         Matcher detail=Pattern.compile("^/api/v1/books/([0-9]+)$").matcher(path);if(detail.matches()){json(x,200,publicJson(novel.detail(detail.group(1)).raw));return;}
         Matcher directory=Pattern.compile("^/api/v1/books/([0-9]+)/directory$").matcher(path);if(directory.matches()){Map<String,String> q=query(x.getRequestURI().getRawQuery());json(x,200,new JSONObject().put("items",novel.directory(directory.group(1),"true".equals(q.get("force")))));return;}
@@ -118,7 +136,7 @@ public final class Server {
       json(x,404,new JSONObject().put("error","接口不存在"));
     }catch(IllegalArgumentException|JSONException e){json(x,400,new JSONObject().put("error","请求参数无效"));}
     catch(Exception e){System.err.println("request failed "+(path.startsWith("/install/")?"/install/[redacted]":path)+" "+e.getClass().getSimpleName());json(x,502,new JSONObject().put("error",e instanceof IOException&&e.getMessage()!=null&&!e.getMessage().contains("http")?e.getMessage():"服务暂不可用，请稍后重试"));}
-    finally{x.close();}
+    finally{if(!deferred)x.close();}
   }
   static Map<String,String> query(String raw){Map<String,String> out=new HashMap<>();if(raw!=null)for(String part:raw.split("&")){String[] p=part.split("=",2);out.put(URLDecoder.decode(p[0],java.nio.charset.StandardCharsets.UTF_8),p.length>1?URLDecoder.decode(p[1],java.nio.charset.StandardCharsets.UTF_8):"");}return out;}
   JSONObject publicJson(JSONObject value)throws Exception{return rewriteMedia(new JSONObject(value.toString()));}

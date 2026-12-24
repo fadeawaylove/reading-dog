@@ -13,19 +13,26 @@ import org.json.*;
 
 final class ShelfBatch {
   private static final HttpClient client=HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(6)).build();
-  // Start all requests asynchronously. Limit only HTML parsing on the small server heap.
+  // Start network I/O asynchronously. Bound parsing on the small server heap.
   private static final ExecutorService parsers=Executors.newFixedThreadPool(2,r->{
     Thread t=new Thread(r,"shelf-parser");t.setDaemon(true);return t;
   });
   static CompletableFuture<JSONObject> fetch(NovelApi api,String id){
-    HttpRequest.Builder request=HttpRequest.newBuilder(URI.create("https://fanqienovel.com/page/"+id)).timeout(Duration.ofSeconds(12));
+    return fetch(id,"https://fanqienovel.com/page/"+id,12,html->api.parseDetail(id,html).raw);
+  }
+  static CompletableFuture<JSONObject> directory(NovelApi api,String id){
+    return fetch(id,NovelApi.directoryUrl(id),25,json->new JSONObject().put("book_id",id).put("items",api.parseDirectory(id,json)));
+  }
+  interface Parser {JSONObject parse(String text)throws Exception;}
+  static CompletableFuture<JSONObject> fetch(String id,String url,int seconds,Parser parser){
+    HttpRequest.Builder request=HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofSeconds(seconds));
     NovelApi.webHeaders(id).forEach(request::setHeader);
     request.setHeader("Accept-Encoding","gzip");
     return client.sendAsync(request.build(),HttpResponse.BodyHandlers.ofByteArray()).thenApplyAsync(response->{
       if(response.statusCode()!=200)throw new IllegalStateException();
       try(InputStream raw=new ByteArrayInputStream(response.body());
           InputStream in="gzip".equalsIgnoreCase(response.headers().firstValue("Content-Encoding").orElse(""))?new GZIPInputStream(raw):raw){
-        return api.parseDetail(id,new String(in.readAllBytes(),StandardCharsets.UTF_8)).raw;
+        return parser.parse(new String(in.readAllBytes(),StandardCharsets.UTF_8));
       }catch(Exception e){throw new CompletionException(e);}
     },parsers);
   }

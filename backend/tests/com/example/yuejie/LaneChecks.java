@@ -1,6 +1,37 @@
 package com.example.yuejie;
 import java.util.*;import java.util.concurrent.*;
 public final class LaneChecks {
+ static void catalogChecks()throws Exception{
+  com.sun.net.httpserver.HttpServer upstream=com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1",0),0);
+  ExecutorService pool=Executors.newCachedThreadPool();
+  CountDownLatch started=new CountDownLatch(8),release=new CountDownLatch(1);
+  upstream.setExecutor(pool);
+  upstream.createContext("/",exchange->{
+   String id=exchange.getRequestURI().getPath().substring(1);
+   started.countDown();
+   try{
+    if(Integer.parseInt(id)<=2)release.await(10,TimeUnit.SECONDS);
+    byte[] body=new org.json.JSONObject().put("book_id",id).toString().getBytes("UTF-8");
+    exchange.sendResponseHeaders(200,body.length);
+    exchange.getResponseBody().write(body);
+   }catch(InterruptedException e){Thread.currentThread().interrupt();}
+   finally{exchange.close();}
+  });
+  upstream.start();
+  try{
+   Map<String,CompletableFuture<org.json.JSONObject>> jobs=new HashMap<>();
+   for(int i=1;i<=8;i++){
+    String id=""+i;
+    jobs.put(id,ShelfBatch.fetch(id,"http://127.0.0.1:"+upstream.getAddress().getPort()+"/"+id,12,org.json.JSONObject::new));
+   }
+   if(!started.await(4,TimeUnit.SECONDS))throw new AssertionError("network requests queued");
+   for(int i=3;i<=8;i++)if(!jobs.get(""+i).get(2,TimeUnit.SECONDS).getString("book_id").equals(""+i))throw new AssertionError();
+   if(jobs.get("1").isDone()||jobs.get("2").isDone())throw new AssertionError("waited for slow responses");
+   release.countDown();
+   CompletableFuture.allOf(jobs.values().toArray(new CompletableFuture<?>[0])).get(2,TimeUnit.SECONDS);
+   System.out.println("PASS eight HTTP requests active, six parsed before two slow responses");
+  }finally{release.countDown();upstream.stop(0);pool.shutdownNow();}
+ }
  public static void main(String[] args)throws Exception{org.json.JSONObject books=new org.json.JSONObject();
   Map<String,CompletableFuture<org.json.JSONObject>> pending=new ConcurrentHashMap<>();
   CountDownLatch started=new CountDownLatch(24);
@@ -31,6 +62,7 @@ public final class LaneChecks {
   stream.get(1,TimeUnit.SECONDS);
   if(!delivered.isEmpty())throw new AssertionError("failed book emitted");
   System.out.println("PASS 23 shelf updates delivered before slow failure");
+  catalogChecks();
   RequestLanes lanes=new RequestLanes();ExecutorService threads=Executors.newFixedThreadPool(4);List<String> order=Collections.synchronizedList(new ArrayList<>());
   try(RequestLanes.Lease slow=lanes.enter(true,2)){
    Future<?> body=threads.submit(()->{try(RequestLanes.Lease ignored=lanes.enter(false,0)){order.add("body");}catch(Exception e){throw new RuntimeException(e);}});body.get(1,TimeUnit.SECONDS);
