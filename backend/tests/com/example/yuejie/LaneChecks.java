@@ -5,15 +5,32 @@ public final class LaneChecks {
   Map<String,CompletableFuture<org.json.JSONObject>> pending=new ConcurrentHashMap<>();
   CountDownLatch started=new CountDownLatch(24);
   for(int i=1;i<=24;i++)books.put(""+i,i==1);
-  CompletableFuture<org.json.JSONObject> results=CompletableFuture.supplyAsync(()->ShelfBatch.check(books,id->{
+  CompletableFuture<org.json.JSONObject> results=CompletableFuture.supplyAsync(()->{
+   try{return ShelfBatch.check(books,id->{
    CompletableFuture<org.json.JSONObject> job=new CompletableFuture<>();pending.put(id,job);started.countDown();return job;
-  }));
+   });}catch(java.io.IOException e){throw new CompletionException(e);}
+  });
   if(!started.await(3,TimeUnit.SECONDS))throw new AssertionError("waited before starting all checks");
   pending.forEach((id,job)->{if(id.equals("3"))job.completeExceptionally(new RuntimeException());
     else job.complete(new org.json.JSONObject().put("book_id",id).put("abstract","details").put("chapter_count",10));});
   org.json.JSONObject out=results.get(2,TimeUnit.SECONDS);
   if(out.length()!=23||out.has("3")||out.getJSONObject("2").has("abstract")||!out.getJSONObject("1").has("abstract"))throw new AssertionError(out);
   System.out.println("Shelf fanout OK: 24 started before any response, partial failure isolated");
+  CompletableFuture<org.json.JSONObject> slowBook=new CompletableFuture<>();
+  BlockingQueue<String> delivered=new LinkedBlockingQueue<>();
+  CompletableFuture<Void> stream=CompletableFuture.runAsync(()->{
+   try{ShelfBatch.deliver(books,id->id.equals("1")?slowBook:
+     CompletableFuture.completedFuture(new org.json.JSONObject().put("book_id",id)),
+     item->delivered.add(item.getString("book_id")));
+   }catch(java.io.IOException e){throw new CompletionException(e);}
+  });
+  Set<String> fast=new HashSet<>();
+  for(int i=0;i<23;i++)fast.add(delivered.poll(1,TimeUnit.SECONDS));
+  if(fast.size()!=23||fast.contains(null)||fast.contains("1")||stream.isDone())throw new AssertionError("blocked on first book");
+  slowBook.completeExceptionally(new java.io.IOException());
+  stream.get(1,TimeUnit.SECONDS);
+  if(!delivered.isEmpty())throw new AssertionError("failed book emitted");
+  System.out.println("PASS 23 shelf updates delivered before slow failure");
   RequestLanes lanes=new RequestLanes();ExecutorService threads=Executors.newFixedThreadPool(4);List<String> order=Collections.synchronizedList(new ArrayList<>());
   try(RequestLanes.Lease slow=lanes.enter(true,2)){
    Future<?> body=threads.submit(()->{try(RequestLanes.Lease ignored=lanes.enter(false,0)){order.add("body");}catch(Exception e){throw new RuntimeException(e);}});body.get(1,TimeUnit.SECONDS);

@@ -32,9 +32,15 @@ public final class Server {
   }
   public static void main(String[] args)throws Exception{
     Server server=new Server();HttpServer http=HttpServer.create(new InetSocketAddress("0.0.0.0",Integer.parseInt(System.getenv().getOrDefault("PORT","3000"))),32);
-    http.createContext("/",server::handle);http.setExecutor(new ThreadPoolExecutor(2,4,60,TimeUnit.SECONDS,new ArrayBlockingQueue<>(32),new ThreadPoolExecutor.CallerRunsPolicy()));http.start();
+    // Keep long-lived shelf streams off the workers serving reading and directory requests.
+    ExecutorService streams=new ThreadPoolExecutor(0,8,30,TimeUnit.SECONDS,new SynchronousQueue<>());
+    http.createContext("/",x->{
+      if(!x.getRequestURI().getPath().equals("/api/v1/shelf/stream")){server.handle(x);return;}
+      try{streams.execute(()->{try{server.handle(x);}catch(IOException ignored){x.close();}});}
+      catch(RejectedExecutionException e){x.sendResponseHeaders(503,-1);x.close();}
+    });http.setExecutor(new ThreadPoolExecutor(2,4,60,TimeUnit.SECONDS,new ArrayBlockingQueue<>(32),new ThreadPoolExecutor.CallerRunsPolicy()));http.start();
     ScheduledExecutorService backups=Executors.newSingleThreadScheduledExecutor();backups.scheduleWithFixedDelay(()->{try{Path folder=server.data.resolve("backups");Files.createDirectories(folder);Path file=folder.resolve("library-"+LocalDate.now(ZoneOffset.UTC)+".db");if(!Files.exists(file))server.sync.backup(file);try(var files=Files.list(folder)){List<Path> sorted=files.sorted(Comparator.reverseOrder()).toList();for(int i=7;i<sorted.size();i++)Files.deleteIfExists(sorted.get(i));}}catch(Exception e){System.err.println("backup failed: "+e.getClass().getSimpleName());}},60,86400,TimeUnit.SECONDS);
-    Runtime.getRuntime().addShutdownHook(new Thread(()->{http.stop(3);backups.shutdown();try{server.sync.close();}catch(Exception ignored){}}));System.out.println("Reading Dog backend ready");
+    Runtime.getRuntime().addShutdownHook(new Thread(()->{http.stop(3);streams.shutdownNow();backups.shutdown();try{server.sync.close();}catch(Exception ignored){}}));System.out.println("Reading Dog backend ready");
   }
   void handle(HttpExchange x)throws IOException{
     String path=x.getRequestURI().getPath();
@@ -77,6 +83,22 @@ public final class Server {
       }
       if(!x.getRequestMethod().equals("POST")){json(x,405,new JSONObject().put("error","请求方法无效"));return;}
       JSONObject body=new JSONObject(new String(readLimited(x.getRequestBody(),2*1024*1024),java.nio.charset.StandardCharsets.UTF_8));
+      if(path.equals("/api/v1/shelf/stream")){
+        JSONObject books=body.getJSONObject("books");
+        ShelfBatch.validate(books);
+        x.getResponseHeaders().set("Content-Type","application/x-ndjson; charset=utf-8");
+        x.getResponseHeaders().set("Cache-Control","no-store");
+        x.sendResponseHeaders(200,0);
+        try(OutputStream out=x.getResponseBody()){
+          ShelfBatch.deliver(books,id->ShelfBatch.fetch(novel,id),book->{
+            JSONObject safe;
+            try{safe=publicJson(book);}catch(Exception malformed){return;}
+            out.write((safe.toString()+"\n").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            out.flush();
+          });
+        }catch(IOException disconnected){return;}
+        return;
+      }
       if(path.equals("/api/v1/shelf/check")){
         JSONObject books=ShelfBatch.check(body.getJSONObject("books"),id->ShelfBatch.fetch(novel,id));
         json(x,200,new JSONObject().put("books",publicJson(books)));return;

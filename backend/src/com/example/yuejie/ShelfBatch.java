@@ -29,26 +29,49 @@ final class ShelfBatch {
       }catch(Exception e){throw new CompletionException(e);}
     },parsers);
   }
-  static JSONObject check(JSONObject books,Function<String,CompletableFuture<JSONObject>> lookup){
+  interface Sink {void send(JSONObject book)throws IOException;}
+
+  static void validate(JSONObject books){
     for(String id:books.keySet()){
       NovelApi.id(id);
       books.getBoolean(id);
     }
-    Map<String,CompletableFuture<JSONObject>> jobs=new HashMap<>();
-    for(String id:books.keySet()){
-      try{jobs.put(id,lookup.apply(id));}catch(RuntimeException ignored){}
-    }
-    CompletableFuture.allOf(jobs.values().toArray(new CompletableFuture<?>[0]))
-        .exceptionally(error->null).completeOnTimeout(null,14,TimeUnit.SECONDS).join();
+  }
+
+  static JSONObject check(JSONObject books,Function<String,CompletableFuture<JSONObject>> lookup)throws IOException{
+    validate(books);
     JSONObject results=new JSONObject();
-    for(var job:jobs.entrySet()){
-      String id=job.getKey();
-      CompletableFuture<JSONObject> f=job.getValue();
-      if(!f.isDone()||f.isCompletedExceptionally())continue;
-      JSONObject book=f.join();
-      if(book==null||!id.equals(book.optString("book_id")))continue;
-      results.put(id,books.getBoolean(id)?book:new JSONObject(book,"book_id","chapter_count","last_chapter_title","creation_status"));
-    }
+    deliver(books,lookup,book->results.put(book.getString("book_id"),book));
     return results;
+  }
+
+  // The exchange thread is the sole writer. Never block an HTTP client callback on a slow phone.
+  static void deliver(JSONObject books,Function<String,CompletableFuture<JSONObject>> lookup,Sink sink)throws IOException{
+    BlockingQueue<String> ready=new LinkedBlockingQueue<>();
+    Map<String,CompletableFuture<JSONObject>> jobs=new HashMap<>();
+    long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(14);
+    for(String id:books.keySet()){
+      try{
+        CompletableFuture<JSONObject> job=lookup.apply(id);
+        jobs.put(id,job);
+        job.whenComplete((value,error)->ready.add(id));
+      }catch(RuntimeException ignored){}
+    }
+    try{
+      while(!jobs.isEmpty()){
+        String id=ready.poll(Math.max(0,deadline-System.nanoTime()),TimeUnit.NANOSECONDS);
+        if(id==null)break;
+        CompletableFuture<JSONObject> job=jobs.remove(id);
+        if(job.isCompletedExceptionally())continue;
+        JSONObject book=job.join();
+        if(book==null||!id.equals(book.optString("book_id")))continue;
+        sink.send(books.getBoolean(id)?book:new JSONObject(book,"book_id","chapter_count","last_chapter_title","creation_status"));
+      }
+    }catch(InterruptedException e){
+      Thread.currentThread().interrupt();
+      throw new InterruptedIOException();
+    }finally{
+      for(var job:jobs.values())job.cancel(true);
+    }
   }
 }
