@@ -29,7 +29,7 @@ final class ReaderPaginator {
   }
   if(annotated!=null)text=annotated.toString();
   this.text=text;this.title=title;this.width=width;this.height=height;this.density=density;comments=settings.comments;tightSpacing=!settings.legacyLineSpacing;paint.setAntiAlias(true);titlePaint.setAntiAlias(true);
-  Set<Integer> active=new HashSet<>();if(comments)for(Map.Entry<Integer,Long> e:counts.entrySet())if(e.getValue()!=null&&e.getValue()>0)active.add(e.getKey());commentParagraphs=Collections.unmodifiableSet(active);
+  commentParagraphs=BubbleSlots.reserve(comments,counts);
   left=24*density;top=30*density;bottom=height-37*density;paragraphGap=tightSpacing?ReaderTextLayout.inkHeight(bodyPaint(settings,scaled))*settings.spacingPercent/200f:(20+Math.min(20,Math.max(0,ReaderSettings.normalizeSpacing(settings.lineSpacing)-220))*.3f)*density;bubbleWidth=(settings.font<=19?24:settings.font<=29?26:30)*density;
   paint.setTextSize(settings.font*scaled);settings.configureBodyPaint(paint);paint.setColor(settings.ink());paint.setLetterSpacing(0);lineSpace=tightSpacing?ReaderTextLayout.inkHeight(paint)*settings.spacingPercent/100f:Math.round(paint.getTextSize()*((ReaderSettings.normalizeSpacing(settings.lineSpacing)-140)/100.0));
   titlePaint.setTypeface(paint.getTypeface());titlePaint.setFakeBoldText(true);titlePaint.setColor(settings.ink());int increment=settings.font<20?4:settings.font<25?3:settings.font<30?2:1;titlePaint.setTextSize(ReaderTextLayout.headingSize(paint.getTextSize(),(settings.font+increment)*scaled,density));

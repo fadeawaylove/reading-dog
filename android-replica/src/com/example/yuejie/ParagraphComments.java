@@ -1,6 +1,6 @@
 package com.example.yuejie;
 import android.graphics.Color;import android.view.*;import android.widget.*;import org.json.*;import java.util.*;import java.util.concurrent.*;import static com.example.yuejie.PaperUi.*;
-/** Owns requests and overlays; changed inline elements request a reflow when the reader is idle. */
+/** Owns requests and overlays; the current chapter layout never depends on late responses. */
 final class ParagraphComments {
  final ReaderActivity a;ParagraphCommentApi api;final CommentExecutor worker=new CommentExecutor();CommentPages pages;
  String chapterId="",version="",attached="",error="",paraId="",paraText="",cursor="";JSONObject metadata,stats;final Map<Integer,Long> counts=new HashMap<>();final Map<String,Map<Integer,Long>> chapterCounts=new ConcurrentHashMap<>();final Map<String,ParagraphSnapshot> snapshots=new ConcurrentHashMap<>();volatile int generation,panelGeneration;volatile boolean closed;boolean loading,more,cacheOnly;FrameLayout layer,imageLayer;LinearLayout panel,rows;ListView commentList;BaseAdapter adapter;final List<JSONObject> displayed=new ArrayList<>();TextView status,footer,emptyState;final Set<String> seen=new HashSet<>();final List<String> imageUrls=new ArrayList<>();Future<?> task;
@@ -12,7 +12,7 @@ final class ParagraphComments {
  void networkRecovered(){if(closed||!a.foreground)return;if(a.revisions!=null)a.revisions.check(false,false);cache().resetFailures();if(pendingRetry!=null)resumeRetry();if(layer!=null){pageFailed=false;for(String requested:new ArrayList<>(panelPages.keySet())){CommentStore.Entry entry=cache().cached(scope(),requested);if(entry==null||entry.stale){retryPage(requested);return;}}if(displayed.isEmpty())load(false);else ensureAhead();}else nearby();}
  void registerNetwork(){try{network=(android.net.ConnectivityManager)a.getSystemService(android.content.Context.CONNECTIVITY_SERVICE);networkCallback=new android.net.ConnectivityManager.NetworkCallback(){public void onAvailable(android.net.Network n){NovelApi.MAIN.post(()->networkRecovered());}};network.registerDefaultNetworkCallback(networkCallback);}catch(Exception ignored){}}
  void unregisterNetwork(){try{if(network!=null&&networkCallback!=null)network.unregisterNetworkCallback(networkCallback);}catch(Exception ignored){}}
- void contentPrefetchChanged(){nearbyGeneration++;nearbyWindow="";stopWarm();cache().prune();if(a.settings.commentPrefetch){warmUpcoming();if(layer!=null)ensureAhead();else nearby();}}
+ void contentPrefetchChanged(){nearbyGeneration++;nearbyWindow="";stopWarm();cache().prune();warmUpcoming();if(a.settings.commentPrefetch){if(layer!=null)ensureAhead();else nearby();}}
  boolean mappingStale;
  void metadataChanged(JSONObject value){String next=value.optString("item_version");if(layer!=null&&!panelVersion.equals(next))dismiss();metadata=value;version=next;mappingStale=false;}
  boolean versionProblem(Exception error){String message=error==null?"":error.getMessage();return message!=null&&(message.contains("正文版本")||message.contains("正文已更新")||message.contains("映射不一致"));}
@@ -37,29 +37,82 @@ final class ParagraphComments {
   if(value!=null){snapshots.put(id,value);chapterCounts.put(id,value.counts);return value.counts;}
   snapshots.remove(id);chapterCounts.remove(id);return Collections.emptyMap();
  }
+ // Called on the typesetter only. Use the prepared snapshot immediately, including
+ // cached zero counts. On a cold jump give the comment lane a bounded head start.
+ Map<Integer,Long> openingCounts(JSONObject body){
+  Map<Integer,Long> cached=cachedCounts(body);
+  if(snapshots.containsKey(body.optString("id"))||closed||!SyncEngine.online(a))return cached;
+  int token=warmGeneration;
+  String id=body.optString("id");
+  long deadline=android.os.SystemClock.elapsedRealtime()+2000;
+  try{
+   for(int attempt=0;attempt<2&&warmValid(token);attempt++){
+    CompletableFuture<Boolean> verifying=new CompletableFuture<>();
+    worker.enqueue(CommentExecutor.NEXT,()->warmValid(token)&&!verifying.isCancelled(),()->{
+     boolean pending=false;
+     try{
+      JSONObject meta=api.metadata(a.bookId,id,()->warmValid(token));
+      if(warmValid(token)&&body.optString("text").equals(meta.optString("text")))
+       pending=api.readStats(a.bookId,id,meta.getString("item_version"),()->warmValid(token)).verifying;
+     }catch(Exception ignored){} // Attach owns recovery after a failed or slow request.
+     finally{verifying.complete(pending);}
+    });
+    try{
+     if(!verifying.get(Math.max(0,deadline-android.os.SystemClock.elapsedRealtime()),TimeUnit.MILLISECONDS))break;
+    }finally{verifying.cancel(false);}
+    if(attempt!=0||deadline-android.os.SystemClock.elapsedRealtime()<1250)break;
+    Thread.sleep(1100); // Server confirms a cold response after one second, off the UI and network lanes.
+   }
+  }catch(InterruptedException e){Thread.currentThread().interrupt();}
+  catch(ExecutionException|TimeoutException|CancellationException|RejectedExecutionException ignored){}
+  return cachedCounts(body);
+ }
  void stopWarm(){warmGeneration++;nearbyGeneration++;warmWindow="";nearbyWindow="";cache().prune();}
+ boolean warmed;
  void warmUpcoming(){
-  if(closed||!a.foreground||!a.settings.comments||!a.settings.commentPrefetch||a.directory==null){stopWarm();return;}
+  if(closed||!a.foreground||!a.settings.comments||a.directory==null){stopWarm();return;}
   List<String> targets=new ArrayList<>();for(int n=1;n<=1&&a.index+n<a.directory.length();n++)targets.add(a.chapterId(a.index+n));
-  String window=targets.toString();if(!window.equals(warmWindow)){warmGeneration++;warmWindow=window;}
-  else if(warmTask!=null&&!warmTask.isDone()){nearby();return;}
+  String window=targets.toString();if(!window.equals(warmWindow)){warmGeneration++;warmWindow=window;warmed=false;}
+  else if(warmed||warmTask!=null&&!warmTask.isDone()){nearby();return;}
   final int token=warmGeneration;pages.prune();
   Set<String> keep=new HashSet<>(targets);keep.add(a.chapterId(a.index));if(a.index>0)keep.add(a.chapterId(a.index-1));snapshots.keySet().retainAll(keep);chapterCounts.keySet().retainAll(keep);
-  warmTask=warmer.enqueue(CommentExecutor.NEARBY,()->warmValid(token)&&a.foreground&&a.settings.comments,()->{for(String id:targets){if(!warmValid(token))return;JSONObject body=a.library.chapter(a.bookId,id);
-   // Next chapter has priority; its body completion schedules another pass.
-   if(body==null)return;
-   ParagraphSnapshot old=ParagraphSnapshot.cached(api,a.bookId,body);if(old!=null)publishWarm(token,id,old);
-   try{JSONObject meta=api.metadata(a.bookId,id,()->warmValid(token));if(!warmValid(token))return;String v=meta.optString("item_version");CommentStore.Entry stats=api.cache.get(ParagraphCommentApi.key("stats",a.bookId,id,v,"",""));JSONObject result=stats!=null&&!stats.stale?stats.value:api.stats(a.bookId,id,v);if(warmValid(token))publishWarm(token,id,new ParagraphSnapshot(meta,result));}catch(Exception ignored){}
-  }});
+  if(!targets.isEmpty())warmCounts(token,targets.get(0),0);
+ }
+ void warmCounts(int token,String id,int attempt){
+  if(!warmValid(token)||!a.foreground||!a.settings.comments)return;
+  warmTask=warmer.enqueue(CommentExecutor.NEXT,()->warmValid(token)&&a.foreground&&a.settings.comments,()->{
+   JSONObject body=a.library.chapter(a.bookId,id);
+   if(body==null)return; // Chapter prefetch calls warmUpcoming on completion.
+   if(attempt==0){
+    ParagraphSnapshot old=ParagraphSnapshot.cached(api,a.bookId,body);
+    if(old!=null)publishWarm(token,id,old);
+   }
+   boolean again;
+   try{
+    JSONObject meta=api.metadata(a.bookId,id,()->warmValid(token));
+    if(!warmValid(token)||!body.optString("text").equals(meta.optString("text")))return;
+    ParagraphCommentApi.Stats result=api.readStats(a.bookId,id,meta.getString("item_version"),()->warmValid(token));
+    if(!warmValid(token))return;
+    publishWarm(token,id,new ParagraphSnapshot(meta,result.counts));
+    again=result.verifying;
+   }catch(Exception failed){again=true;}
+   final boolean retry=again&&attempt<CHECK_DELAYS.length;
+   NovelApi.MAIN.post(()->{
+    if(!warmValid(token))return;
+    warmed=true;
+    if(retry)a.handler.postDelayed(()->warmCounts(token,id,attempt+1),CHECK_DELAYS[attempt]);
+   });
+  });
  }
  boolean warmValid(int token){return !closed&&token==warmGeneration;}
  void publishWarm(int token,String id,ParagraphSnapshot value){NovelApi.MAIN.post(()->{if(!warmValid(token)||!a.foreground||!a.settings.comments)return;for(JSONObject body:a.chapters.values())if(id.equals(body.optString("id"))&&!value.matches(body))return;
   snapshots.put(id,value);Map<Integer,Long> previous=chapterCounts.put(id,value.counts);
   if(id.equals(chapterId)&&value.matches(a.chapter)){metadataChanged(value.metadata);setStats(value.stats);}
-  if(previous==null||!previous.equals(value.counts))a.neighborCommentsChanged(id);nearby();
+  if(!id.equals(chapterId)&&(previous==null||!previous.keySet().equals(value.counts.keySet())))a.neighborCommentsChanged(id);
+  nearby();
  });}
  void applyCached(JSONObject data){if(!a.settings.comments||data==null||!data.optString("id").equals(chapterId))return;ParagraphSnapshot value=snapshots.get(chapterId);if(value!=null&&value.matches(data)){metadataChanged(value.metadata);setStats(value.stats);}}
- // Page entries request live counts. Preparing neighbors and repagination are not entries.
+ // Reopening a chapter refreshes counts. Turning a page within it does not.
  int waitingForMapping;
  void attach(JSONObject data){attach(data,false);}
  void attach(JSONObject data,boolean entered){
@@ -129,7 +182,7 @@ final class ParagraphComments {
   });
  }
  boolean valid(int token,String id){return !closed&&token==generation&&id.equals(chapterId);}
- // Page entries supersede follow-ups even within the same chapter. Reflows do not.
+ // An explicit chapter refresh supersedes pending verification.
  private volatile int statsVisit;
  private Runnable verification;
  private static final long[] CHECK_DELAYS={2000,4000,8000,20000,12000};
@@ -154,7 +207,7 @@ final class ParagraphComments {
  private void requestStats(int token,String id,String v,int visit,int attempt){
   boolean needCache=stats==null&&attempt==0;
   java.util.function.BooleanSupplier active=()->valid(token,id)&&visit==statsVisit;
-  // Keep one regular request per committed turn, but drop obsolete background checks.
+  // Drop obsolete background checks.
   worker.enqueue(attempt==0?CommentExecutor.NEXT:CommentExecutor.NEARBY,
       ()->valid(token,id)&&(attempt==0||visit==statsVisit),()->{
    try{
@@ -182,7 +235,7 @@ final class ParagraphComments {
   });
  }
  void setStats(JSONObject value){applyStats(new ParagraphSnapshot(metadata,value));}
- void applyStats(ParagraphSnapshot snapshot){stats=snapshot.stats;counts.clear();counts.putAll(snapshot.counts);chapterCounts.put(chapterId,snapshot.counts);snapshots.put(chapterId,snapshot);a.commentsChanged();a.surface.invalidate();nearby();}
+ void applyStats(ParagraphSnapshot snapshot){stats=snapshot.stats;counts.clear();counts.putAll(snapshot.counts);chapterCounts.put(chapterId,snapshot.counts);snapshots.put(chapterId,snapshot);a.surface.invalidate();nearby();}
  Map<Integer,Long> counts(String id){return id.equals(chapterId)?counts:chapterCounts.getOrDefault(id,Collections.emptyMap());}
  void retry(){attached="";attach(a.chapter);}
  void open(int start){if(mappingStale){retry();return;}if(metadata==null||!a.settings.comments||a.surface.animating())return;JSONArray paras=metadata.optJSONArray("paragraph_meta");JSONObject chosen=null;for(int i=0;paras!=null&&i<paras.length();i++){JSONObject p=paras.optJSONObject(i);if(p.optInt("start",-1)==start){chosen=p;break;}}if(chosen==null)return;dismiss();a.hideOverlays();a.surface.cancelAnimation();paraId=chosen.optString("id");paraText=chosen.optString("text");cursor="";more=true;loading=false;seen.clear();imageUrls.clear();panelGeneration++;panelVersion=version;panelPages.clear();pageEpoch++;

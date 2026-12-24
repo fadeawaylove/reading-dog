@@ -37,6 +37,7 @@ public final class CommentPrefetchChecks extends Instrumentation {
   comments.api.cache.remove(map);comments.api.cache.remove(statsKey);
   AtomicInteger metadataCalls=new AtomicInteger(),statsCalls=new AtomicInteger();
   comments.api.remote=(method,request)->{
+   if(NEXT.equals(request.optString("chapter"))&&method.equals("comments/stats"))return statistics;
    if(method.equals("comments/metadata")&&metadataCalls.incrementAndGet()==1)throw new IOException("temporary empty body");
    if(method.equals("comments/stats")&&statsCalls.incrementAndGet()==1)throw new IOException("temporary empty stats");
    return remote(method,request);
@@ -56,10 +57,11 @@ public final class CommentPrefetchChecks extends Instrumentation {
   CountDownLatch release=new CountDownLatch(1);
   boolean stable=reader.settings.einkStable;
   comments.api.remote=(method,request)->{
+   if(NEXT.equals(request.optString("chapter"))&&method.equals("comments/stats"))return statistics;
    if(!method.equals("comments/stats"))return remote(method,request);
    int n=requests.incrementAndGet();
    if(n==1)release.await(10,TimeUnit.SECONDS);
-   if(n==10)throw new IOException("temporary offline");
+   if(n==2)throw new IOException("temporary offline");
    return new JSONObject(statistics.toString()).put("0",80+n);
   };
   ui(()->{reader.settings.einkStable=true;callActivityOnPause(reader);callActivityOnResume(reader);});
@@ -68,28 +70,24 @@ public final class CommentPrefetchChecks extends Instrumentation {
   ui(()->{for(int i=0;i<3;i++){reader.commit(reader.adjacent(1));reader.commit(reader.adjacent(-1));}});
   ok(reader.surface.frame.pageIndex==0&&!reader.busy&&requests.get()==1,"six rapid turns complete while the backend is blocked");
   release.countDown();
-  until(()->Long.valueOf(87).equals(reader.surface.pages[1].counts.get(0)),"latest count rendered in stable mode");
-  ok(requests.get()==7,"resume and every forward and return turn request counts despite visible bubbles");
-  JSONObject partial=new JSONObject().put("0",87);
-  cache.put(key,partial);
-  ui(()->comments.setStats(partial));ready();
-  ui(()->reader.commit(reader.adjacent(1)));
+  until(()->Long.valueOf(81).equals(reader.surface.pages[1].counts.get(0)),"latest count rendered in stable mode");
+  ReaderSurface.Frame initial=reader.surface.frame;
+  int revision=reader.revision;
+  JSONObject partial=new JSONObject().put("0",81);
+  ui(()->{comments.setStats(partial);reader.commit(reader.adjacent(1));});
   int middle=reader.anchor;String middleOp=version();
-  until(()->requests.get()==8&&!reader.busy&&comments.counts.size()==80,"partial counts restored");
-  ok(middle>0&&reader.anchor==middle&&middleOp.equals(version()),"mid-chapter reflow keeps exact character offset and sync operation");
-  JSONObject empty=new JSONObject();
-  cache.put(key,empty);
-  ui(()->comments.setStats(empty));ready();
-  ui(()->reader.commit(reader.adjacent(1)));
-  until(()->requests.get()==9&&!reader.busy&&comments.counts.size()==80,"empty cache refresh");
-  ok(Long.valueOf(89).equals(comments.counts.get(0)),"fresh empty cache does not suppress new counts");
+  ui(()->{comments.setStats(new JSONObject());comments.setStats(statistics);});
+  comments.worker.submit(()->{}).get(5,TimeUnit.SECONDS);
+  ok(requests.get()==1,"same-chapter turns reuse one request");
+  ok(reader.surface.frame.layout==initial.layout&&reader.revision==revision&&!reader.busy,"removing and restoring slots never repaginates");
+  ok(middle>0&&reader.anchor==middle&&middleOp.equals(version()),"mid-chapter updates keep exact offset and sync operation");
   ui(()->reader.open(reader.index,0));ready();
   until(()->comments.pendingRetry!=null,"failed same-chapter reopen");
-  ok(requests.get()==10&&Long.valueOf(89).equals(comments.counts.get(0)),"failed page request keeps cached bubbles");
-  until(()->Long.valueOf(91).equals(comments.counts.get(0)),"retry after failed page request");
+  ok(requests.get()==2&&Long.valueOf(81).equals(comments.counts.get(0)),"failed reopen retains cache");
+  until(()->Long.valueOf(83).equals(comments.counts.get(0)),"retry after failed request");
   ui(()->{reader.settings.einkStable=stable;reader.reflow();});ready();
   comments.worker.enqueue(CommentExecutor.NEARBY,()->true,()->{}).get(5,TimeUnit.SECONDS);
-  ok(requests.get()==11,"repagination does not cause a refresh loop");
+  ok(requests.get()==3,"repagination does not cause a refresh loop");
   comments.api.remote=this::remote;
  }
  void stayOnPage()throws Exception{
@@ -98,11 +96,12 @@ public final class CommentPrefetchChecks extends Instrumentation {
   JSONObject partial=new JSONObject(statistics.toString());partial.remove("0");
   long[] time=new long[2];
   comments.api.remote=(method,request)->{
+   if(NEXT.equals(request.optString("chapter"))&&method.equals("comments/stats"))return statistics;
    if(!method.equals("comments/stats"))return remote(method,request);
    if(!request.optBoolean("include_verification"))throw new AssertionError("missing verification flag");
    int n=calls.incrementAndGet();
    if(n<=2)time[n-1]=SystemClock.elapsedRealtime();
-   return new JSONObject().put("counts",n==1?partial:statistics).put("verifying",n==1||n==3||n==5||n==6||n==9||n==10||n==11);
+   return new JSONObject().put("counts",n==1?partial:statistics).put("verifying",n==1||n==3||n==5||n==6||n==7);
   };
   ui(()->{reader.settings.einkStable=true;comments.retry();});
   until(()->calls.get()==1&&!reader.busy&&comments.counts.size()==79&&!reader.surface.pages[1].counts.containsKey(0),"provisional bubbles");
@@ -113,7 +112,9 @@ public final class CommentPrefetchChecks extends Instrumentation {
   String key=ParagraphCommentApi.key("stats",BOOK,CHAPTER,"v1","","");
   ok(comments.api.cache.get(key).value.length()==80&&!comments.api.cache.get(key).value.has("verifying"),"only counts persisted");
   ui(()->reader.commit(reader.adjacent(1)));
-  until(()->calls.get()==3,"second page provisional");
+  ok(calls.get()==2,"page turn did not refresh chapter statistics");
+  ui(()->comments.retry());
+  until(()->calls.get()==3,"explicit chapter refresh provisional");
   comments.worker.submit(()->{}).get(5,TimeUnit.SECONDS);waitForIdleSync();
   long generation=reader.surface.pages[1].generation;
   int revision=reader.revision;
@@ -121,24 +122,16 @@ public final class CommentPrefetchChecks extends Instrumentation {
   Thread.sleep(250);
   ok(reader.surface.pages[1].generation==generation&&reader.revision==revision,"identical verification does not redraw or reflow");
   ui(()->reader.commit(reader.adjacent(-1)));
-  until(()->calls.get()==5,"return provisional");
-  Thread.sleep(150);
-  ui(()->reader.commit(reader.adjacent(1)));
-  until(()->calls.get()==6,"next page provisional");
-  Thread.sleep(2300);
-  ok(calls.get()==7,"only newest page schedules a verification");
-  ui(()->reader.commit(reader.adjacent(-1)));
-  until(()->calls.get()==8,"settled response");
   Thread.sleep(2200);
-  ok(calls.get()==8,"settled page stops requesting");
+  ok(calls.get()==4,"settled chapter stops requesting");
   ui(()->comments.retry());
-  until(()->calls.get()==9,"provisional before pause");
+  until(()->calls.get()==5,"provisional before pause");
   Thread.sleep(150);
   ui(()->callActivityOnPause(reader));
   Thread.sleep(2300);
-  ok(calls.get()==9,"paused reader cancels pending verification");
+  ok(calls.get()==5,"paused reader cancels pending verification");
   ui(()->callActivityOnResume(reader));
-  until(()->calls.get()==12,"slow verification finishes without page turn");
+  until(()->calls.get()==8,"slow verification finishes without page turn");
   ok(reader.anchor==anchor,"slow verification preserves anchor");
   comments.api.remote=this::remote;
   ui(()->reader.settings.einkStable=stable);
@@ -147,19 +140,17 @@ public final class CommentPrefetchChecks extends Instrumentation {
   boolean stable=reader.settings.einkStable;
   int anchor=reader.anchor;
   String progress=version();
+  ReaderSurface.Frame before=reader.surface.frame;int revision=reader.revision;
   ok(reader.surface.frame.layout.commentParagraphs.isEmpty(),"first layout has no bubbles");
   comments.api.cache.put(ParagraphCommentApi.key("stats",BOOK,CHAPTER,"v1","",""),statistics);
   ui(()->{reader.settings.einkStable=true;comments.setStats(statistics);});ready();
-  boolean[] visible={false};
-  ui(()->{
-   ReaderPageView page=reader.surface.pages[1];
-   ReaderPaginator layout=page.frame.layout;
-   List<ReaderPaginator.Fragment> parts=layout.pages.get(page.frame.pageIndex).fragments;
-   visible[0]=Long.valueOf(80).equals(page.counts.get(0))&&!parts.isEmpty()&&layout.commentBubble(parts.get(0))!=null;
-   reader.settings.einkStable=stable;
-  });
-  ok(visible[0],"late stats show a tappable bubble without reopening");
-  ok(reader.anchor==anchor&&progress.equals(version()),"first-page bubble reflow preserves reading progress");
+  ok(reader.surface.frame==before&&reader.revision==revision&&!reader.busy,"late stats keep the displayed frame");
+  ok(reader.surface.pages[1].counts.isEmpty(),"late bubbles wait for the next chapter entry");
+  ok(reader.anchor==anchor&&progress.equals(version()),"first page position and progress stay unchanged");
+  ui(()->{reader.settings.einkStable=stable;reader.open(reader.index,anchor);});ready();
+  until(()->reader.surface.frame.layout.commentParagraphs.size()==80&&reader.surface.pages[1].counts.containsKey(0),"reopen uses cached bubble slots");
+  ReaderPaginator layout=reader.surface.frame.layout;
+  ok(layout.commentBubble(layout.pages.get(0).fragments.get(0))!=null,"prepared bubbles have hit targets");
  }
  void pageAhead()throws Exception{
   ui(()->{reader.settings.commentPrefetch=true;reader.settings.save();});hold("0","c2");ui(()->comments.open(0));until(()->comments.displayed.size()==20&&count("0","c2")==1,"second page prefetch without scroll");
