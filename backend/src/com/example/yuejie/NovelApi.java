@@ -111,7 +111,11 @@ final class NovelApi {
   }
   static boolean metadataCovers(JSONArray metadata,JSONArray directory){if(metadata==null||directory==null||directory.length()==0)return false;Set<String> ids=new HashSet<>();for(int i=0;i<metadata.length();i++){JSONObject item=metadata.optJSONObject(i);if(item!=null&&item.optInt("word_count",-1)>=0)ids.add(item.optString("id"));}for(int i=0;i<directory.length();i++)if(!ids.contains(directory.optJSONObject(i).optString("id")))return false;return true;}
   synchronized JSONObject chapter(String bookId,String chapterId)throws Exception{
-    id(bookId);id(chapterId);JSONObject cached=store.chapter(bookId,chapterId);if(ChapterContent.current(cached))return cached;
+    return chapter(bookId,chapterId,false);
+  }
+  synchronized JSONObject chapter(String bookId,String chapterId,boolean fresh)throws Exception{
+    id(bookId);id(chapterId);
+    if(!fresh){JSONObject cached=store.chapter(bookId,chapterId);if(ChapterContent.current(cached))return cached;}
     JSONObject p=profile("content");try{return chapterRequest(bookId,chapterId,p);}catch(EmptyResponse error){
       sessionKey=null;keyIdentity="";if(!refreshContentProfile(p))throw error;
       // Exactly one retry, with a fresh key bound to the current anonymous identity.

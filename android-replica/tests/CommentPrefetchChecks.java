@@ -19,7 +19,7 @@ public final class CommentPrefetchChecks extends Instrumentation {
  void release(String p,String cursor){CountDownLatch latch=held.remove(p+"|"+cursor);if(latch!=null)latch.countDown();}
  JSONObject content(String chapter)throws Exception{JSONArray paragraphs=new JSONArray(),meta=new JSONArray();StringBuilder text=new StringBuilder();for(int i=0;i<80;i++){if(i>0)text.append("\n\n");int start=text.length();String value="第"+i+"段，"+String.join("",Collections.nCopies(i==0?1:15,"正文与段评提前缓存应互不干扰，切换后仍保留原文位置。"));text.append(value);paragraphs.put(value);meta.put(new JSONObject().put("id",Integer.toString(i)).put("start",start).put("end",text.length()).put("text",value));}return new JSONObject().put("id",chapter).put("title","缓存回归").put("text",text.toString()).put("paragraphs",paragraphs).put("paragraph_meta",meta).put("paragraph_mapping",true).put("item_version","v1");}
  JSONObject response(String p,String cursor)throws Exception{int page=cursor.isEmpty()?0:cursor.equals("c2")?1:2;JSONArray items=new JSONArray();int size=p.equals(shortParagraph)?1:20;for(int i=0;i<size;i++){String text=p.equals(shortParagraph)?"短评论":String.join("",Collections.nCopies(12,"提前缓存评论内容，保持分页游标正确，不影响正文阅读。"));items.put(new JSONObject().put("id",p+"-"+(page*19+i)).put("name","作者"+i).put("text",text).put("likes",i).put("avatar","").put("images",new JSONArray()).put("create_timestamp",1700000000));}return new JSONObject().put("schema",3).put("items",items).put("cursor",page==0?"c2":page==1?"c3":"").put("more",page<2);}
- Object remote(String method,JSONObject request)throws Exception{if(method.equals("comments/metadata")){validations.incrementAndGet();return new JSONObject(body.toString()).put("item_version",backendVersion);}if(method.equals("comments/stats"))return statistics;if(!method.equals("comments/page"))throw new AssertionError("unexpected remote "+method);String p=request.getString("paragraph"),cursor=request.optString("cursor"),key=p+"|"+cursor;calls.computeIfAbsent(key,k->new AtomicInteger()).incrementAndGet();synchronized(this){active++;maxActive=Math.max(maxActive,active);}try{CountDownLatch latch=held.get(key);if(latch!=null){entered.get(key).countDown();if(!latch.await(12,TimeUnit.SECONDS))throw new IOException("fixture timeout");}if(offline||fail.contains(key))throw new IOException("controlled offline");if(invalidVersion&&!cursor.isEmpty())throw new IOException("正文版本已更新，请重新打开段评");return response(p,cursor);}finally{synchronized(this){active--;}}}
+ Object remote(String method,JSONObject request)throws Exception{if(method.equals("comments/metadata")){validations.incrementAndGet();return new JSONObject(body.toString()).put("item_version",backendVersion);}if(method.equals("comments/confirmed"))return statistics;if(!method.equals("comments/page"))throw new AssertionError("unexpected remote "+method);String p=request.getString("paragraph"),cursor=request.optString("cursor"),key=p+"|"+cursor;calls.computeIfAbsent(key,k->new AtomicInteger()).incrementAndGet();synchronized(this){active++;maxActive=Math.max(maxActive,active);}try{CountDownLatch latch=held.get(key);if(latch!=null){entered.get(key).countDown();if(!latch.await(12,TimeUnit.SECONDS))throw new IOException("fixture timeout");}if(offline||fail.contains(key))throw new IOException("controlled offline");if(invalidVersion&&!cursor.isEmpty())throw new IOException("正文版本已更新，请重新打开段评");return response(p,cursor);}finally{synchronized(this){active--;}}}
  void ready()throws Exception{until(()->reader!=null&&!reader.busy&&reader.surface.frame!=null,"reader ready");}
  String version(){try(Cursor c=library.getReadableDatabase().rawQuery("SELECT op FROM sync_state WHERE kind='progress' AND book=?",new String[]{BOOK})){return c.moveToFirst()?c.getString(0):"";}}
  void setup()throws Exception{
@@ -36,11 +36,10 @@ public final class CommentPrefetchChecks extends Instrumentation {
   AtomicInteger requests=new AtomicInteger(),ahead=new AtomicInteger();
   CountDownLatch slow=new CountDownLatch(1);
   comments.api.remote=(method,request)->{
-   if(!method.equals("comments/stats"))return remote(method,request);
+   if(!method.equals("comments/confirmed"))return remote(method,request);
    if(NEXT.equals(request.optString("chapter"))){ahead.incrementAndGet();return statistics;}
    int n=requests.incrementAndGet();
-   if(n==1)return new JSONObject().put("counts",new JSONObject()).put("verifying",true);
-   if(n==3)slow.await(9,TimeUnit.SECONDS);
+   if(n==2)slow.await(9,TimeUnit.SECONDS);
    return statistics;
   };
   ok(comments.counts.isEmpty()&&comments.current!=null,"confirmed empty chapter is cached");
@@ -48,7 +47,7 @@ public final class CommentPrefetchChecks extends Instrumentation {
   ok(requests.get()==0&&ahead.get()==0,"fresh zero skips network and first page does not prefetch");
   comments.api.cache.getWritableDatabase().execSQL("UPDATE cache SET updated=1 WHERE k LIKE 'stats-v2:%'");
   ui(()->{comments.snapshots.clear();reader.open(0,0);});ready();
-  ok(requests.get()==2&&comments.counts.size()==80,"expired cache waits for confirmed counts before opening");
+  ok(requests.get()==1&&comments.counts.size()==80,"expired cache waits for confirmed counts before opening");
   ReaderPaginator layout=reader.surface.frame.layout;
   ReaderSurface.Frame displayed=reader.surface.frame;
   int originalAnchor=reader.anchor;
@@ -60,11 +59,11 @@ public final class CommentPrefetchChecks extends Instrumentation {
    callActivityOnPause(reader);callActivityOnResume(reader);
   });ready();
   ok(reader.loadToken==originalToken&&reader.surface.frame==displayed&&reader.anchor==originalAnchor,"unlock after expiry keeps original page without reopening");
-  ok(comments.current==expired&&comments.counts.size()==80&&requests.get()==2,"offline unlock preserves visible bubbles");
+  ok(comments.current==expired&&comments.counts.size()==80&&requests.get()==1,"offline unlock preserves visible bubbles");
   ui(()->{comments.online=()->true;callActivityOnPause(reader);callActivityOnResume(reader);});ready();
-  ok(reader.loadToken==originalToken&&requests.get()==2&&comments.current==expired,"online unlock does not refresh expired bubbles");
+  ok(reader.loadToken==originalToken&&requests.get()==1&&comments.current==expired,"online unlock does not refresh expired bubbles");
   ui(()->{reader.commit(reader.adjacent(1));reader.commit(reader.adjacent(-1));comments.networkRecovered();});
-  ok(reader.surface.frame.layout==layout&&requests.get()==2&&ahead.get()==0,"turning and network recovery never refresh the reading chapter");
+  ok(reader.surface.frame.layout==layout&&requests.get()==1&&ahead.get()==0,"turning and network recovery never refresh the reading chapter");
   int last=layout.pages.size()-1;
   ui(()->reader.commit(new ReaderSurface.Frame(CHAPTER,"一",0,2,layout,last-1)));
   until(()->ahead.get()==1&&reader.layouts.get(1)!=null&&!reader.layouts.get(1).commentParagraphs.isEmpty(),"next chapter prepared near end");
@@ -81,11 +80,11 @@ public final class CommentPrefetchChecks extends Instrumentation {
   slow.countDown();comments.worker.submit(()->{}).get(5,TimeUnit.SECONDS);waitForIdleSync();
   ok(comments.counts.isEmpty()&&reader.surface.frame==before&&reader.anchor==anchor&&op.equals(version()),"late response cannot change current frame or progress");
   ui(()->{callActivityOnPause(reader);callActivityOnResume(reader);});ready();
-  ok(requests.get()==3&&comments.counts.isEmpty()&&reader.surface.frame==before&&reader.anchor==anchor,"unlock does not retry a timed-out chapter");
+  ok(requests.get()==2&&comments.counts.isEmpty()&&reader.surface.frame==before&&reader.anchor==anchor,"unlock does not retry a timed-out chapter");
   ui(()->reader.open(0,0));ready();
-  ok(requests.get()==4&&comments.counts.size()==80,"real reentry requests missing snapshot");
+  ok(requests.get()==3&&comments.counts.size()==80,"real reentry requests missing snapshot");
   ui(()->reader.open(0,0));ready();
-  ok(requests.get()==4,"reopening within five minutes reuses confirmed counts");
+  ok(requests.get()==3,"reopening within five minutes reuses confirmed counts");
   comments.api.remote=this::remote;
  }
  void pageAhead()throws Exception{

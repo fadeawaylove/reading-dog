@@ -49,7 +49,7 @@ with tempfile.TemporaryDirectory(prefix="reading-dog-routes-") as folder:
         assert request("/api/v1/time", auth=False)[0] == 401
         for route in ["search", "detail", "directory", "chapter", "page-metadata"]:
             assert request("/api/v1/" + route, {})[0] == 404, route
-        for route in ["chapters/revision", "comments/metadata", "comments/stats", "comments/page"]:
+        for route in ["chapters/revision", "comments/metadata", "comments/confirmed", "comments/stats", "comments/page"]:
             assert request("/api/v1/" + route, {}, auth=False)[0] == 401, route
             assert request("/api/v1/" + route, {})[0] == 400, route
         cancel = "/api/v1/shelf/cancel"

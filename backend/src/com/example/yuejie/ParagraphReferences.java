@@ -9,7 +9,7 @@ import static com.example.yuejie.ParagraphCommentApi.*;
 final class ParagraphReferences {
  private final ParagraphCommentApi api;
  private final Set<String> pending=ConcurrentHashMap.newKeySet();
- private static final ThreadPoolExecutor workers=new ThreadPoolExecutor(2,2,15,TimeUnit.SECONDS,
+ private static final ThreadPoolExecutor workers=new ThreadPoolExecutor(4,4,15,TimeUnit.SECONDS,
      new ArrayBlockingQueue<>(96),task->{
        Thread t=new Thread(task,"paragraph-reference");
        t.setDaemon(true);
@@ -45,6 +45,20 @@ final class ParagraphReferences {
   return end==start+part.length()||end==start+part.length()-1;
  }
 
+ // Start exact-quote checks as soon as the verified body and first sample are both ready.
+ void prime(String book,String chapter,String version,JSONObject mapping,Stats input){
+  for(String id:input.counts().keySet()){
+   long count=input.counts().optLong(id);
+   if(count<=0||!id.matches("[0-9]{1,9}"))continue;
+   String k=key("reference",book,chapter,version,id,"");
+   if(api.cache.get(k,STATS_TTL)==null)schedule(k,book,chapter,version,id,count,mapping,false);
+  }
+ }
+ boolean checking(String book,String chapter,String version){
+  String suffix=":"+book+":"+chapter+":"+version+":";
+  for(String k:pending)if(k.startsWith("reference"+suffix)||k.startsWith("moved"+suffix))return true;
+  return false;
+ }
  Stats resolve(String book,String chapter,String version,JSONObject mapping,Stats input){
   JSONObject counts=new JSONObject();
   boolean checking=input.verifying();
@@ -102,7 +116,7 @@ final class ParagraphReferences {
     catch(Exception failure){
      if(failure instanceof InterruptedException)Thread.currentThread().interrupt();
      api.cache.put(pageKey,new JSONObject().put("items",new JSONArray()),STATS_TTL-5000);
-    }finally{pending.remove(pageKey);}
+    }finally{pending.remove(pageKey);api.signalStats();}
    });
   }catch(RejectedExecutionException busy){pending.remove(pageKey);}
  }
@@ -154,7 +168,7 @@ final class ParagraphReferences {
      if(error instanceof InterruptedException)Thread.currentThread().interrupt();
      api.cache.put(k,new JSONObject().put("count",count).put("retry",true),STATS_TTL-5000);
      System.err.println("paragraph_reference event=retry reason="+error.getClass().getSimpleName());
-    }finally{pending.remove(k);}
+    }finally{pending.remove(k);api.signalStats();}
    });
   }catch(RejectedExecutionException busy){pending.remove(k);}
  }

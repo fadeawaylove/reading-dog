@@ -25,6 +25,47 @@ final class ParagraphCommentApi {
   String query="aid=1967&iid="+defaults.get("iid")+"&device_platform=android&compliance_status=0&device_id="+defaults.get("device_id");long ms=System.currentTimeMillis(),ts=ms/1000;Map<String,String> h=new HashMap<>();h.put("User-Agent","Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36");h.put("Accept-Encoding","gzip");h.put("X-Argus",ProtocolCrypto.argus(query,ts,ProtocolCrypto.RANDOM.nextInt(0x7fffffff),ProtocolCrypto.utf(body.toString())));h.put("X-Ladon",ProtocolCrypto.ladon(ts,ProtocolCrypto.random(4)));h.put("X-Helios",ProtocolCrypto.ladon(ts,ProtocolCrypto.random(4)));h.put("X-Khronos",Long.toString(ts));h.put("x-ss-req-ticket",Long.toString(ms));String raw=api.transport.request(NovelApi.BASE+path+"?"+query,h,body);if(raw==null||raw.trim().isEmpty())throw new NovelApi.EmptyResponse();JSONObject r=new JSONObject(raw);if(r.optInt("code",-1)!=0)throw new IOException("段评请求失败（"+r.optString("code")+"）");return r.getJSONObject("data");
  }
  synchronized JSONObject versions(String book,boolean force)throws Exception{String key=key("versions",book,"","","","");CommentStore.Entry old=cache.get(key,TimeUnit.MINUTES.toMillis(2));if(!force&&old!=null&&!old.stale)return old.value;JSONObject p=api.profile("content");List<String[]> pairs=api.contentPairs(p);pairs.add(new String[]{"book_id",book});pairs.add(new String[]{"book_type","0"});pairs.add(new String[]{"need_version","true"});JSONObject data=api.signed("/reading/bookapi/directory/all_items/v",pairs,p,null).getJSONObject("data"),out=new JSONObject();JSONArray items=data.getJSONArray("item_data_list");for(int i=0;i<items.length();i++){JSONObject x=items.getJSONObject(i);String v=x.optString("version");if(!v.isEmpty())out.put(x.getString("item_id"),v);}cache.put(key,out);return out;}
+ // Only explicit chapter entry may start statistics. Neighbour, download and revision reads stay body-only.
+ private static final ExecutorService entryWork=new ThreadPoolExecutor(0,6,30,TimeUnit.SECONDS,new SynchronousQueue<>(),r->{
+  Thread t=new Thread(r,"chapter-entry");t.setDaemon(true);return t;
+ });
+ private String entryVersion(String book,String chapter,boolean force)throws InterruptedException{
+  Future<String> task;
+  try{task=entryWork.submit(()->versions(book,force).optString(chapter));}
+  catch(RejectedExecutionException busy){return "";}
+  try{return task.get(500,TimeUnit.MILLISECONDS);}
+  catch(TimeoutException|ExecutionException unavailable){task.cancel(true);return "";}
+ }
+ JSONObject entry(NovelApi reader,String book,String chapter)throws Exception{
+  NovelApi.id(book);NovelApi.id(chapter);
+  String version=entryVersion(book,chapter,false);
+  if(version.isEmpty())return reader.chapter(book,chapter);
+  CompletableFuture<Stats> sample=new CompletableFuture<>();
+  try{
+   entryWork.execute(()->{
+    try{sample.complete(stats(book,chapter,version));}
+    catch(Exception unavailable){sample.completeExceptionally(unavailable);}
+   });
+  }catch(RejectedExecutionException busy){sample.cancel(false);}
+  String k=key("mapping",book,chapter,"","","");
+  CommentStore.Entry old=cache.get(k);
+  JSONObject prior=library.chapter(book,chapter);
+  if(old!=null&&!old.stale&&version.equals(old.value.optString("item_version"))
+     &&(prior==null||prior.optString("text").equals(old.value.optString("text"))))return old.value;
+  JSONObject body;
+  try{body=reader.chapter(book,chapter,true);}
+  catch(Exception failure){
+   if(ChapterContent.current(prior))return prior;
+   throw failure;
+  }
+  if(!body.optBoolean("paragraph_mapping")||!version.equals(entryVersion(book,chapter,true)))return body;
+  JSONObject latest=library.chapter(book,chapter);
+  if(latest!=null&&!latest.optString("text").equals(body.optString("text")))return body;
+  body.put("item_version",version);
+  cache.put(k,body);
+  sample.thenAccept(initial->references.prime(book,chapter,version,body,initial));
+  return body;
+ }
  // A download may have no comment mapping. Revision checks still work for it.
  synchronized JSONObject revision(String book,String chapter,boolean manual)throws Exception{
   NovelApi.id(book);NovelApi.id(chapter);
@@ -97,6 +138,41 @@ final class ParagraphCommentApi {
  }
  private final ConcurrentMap<String,FutureTask<Stats>> pendingStats=new ConcurrentHashMap<>();
 
+ private final Object changes=new Object();
+ private long sequence;
+ void signalStats(){synchronized(changes){sequence++;changes.notifyAll();}}
+ Stats confirmed(String book,String chapter,String version)throws Exception{
+  long deadline=System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(4500);
+  JSONObject mapping=metadata(book,chapter);
+  if(!version.equals(mapping.optString("item_version")))throw new IOException("正文版本已更新，请重试段评");
+  while(true){
+   long observed;
+   synchronized(changes){observed=sequence;}
+   Stats sample=stats(book,chapter,version);
+   Stats resolved=references.resolve(book,chapter,version,mapping,sample);
+   if(!resolved.verifying()){
+    CommentStore.Entry versions=cache.get(key("versions",book,"","","",""));
+    if(versions!=null&&!version.equals(versions.value.optString(chapter)))throw new IOException("正文版本已更新");
+    return resolved;
+   }
+   long left=deadline-System.nanoTime();
+   if(left<=0)throw new IOException("段评尚未确认");
+   synchronized(changes){
+    // Coalesce completions: avoid rebuilding the cross-chapter index for each single quote.
+    // Retryable empty pages can expire without signalling.
+    long until=Math.min(deadline,System.nanoTime()+TimeUnit.SECONDS.toNanos(1));
+    String k=key("stats",book,chapter,version,"","");
+    while((left=until-System.nanoTime())>0){
+     if(sequence!=observed){
+      if(sample.verifying()&&!verifying.containsKey(k))break;
+      if(!sample.verifying()&&!references.checking(book,chapter,version))break;
+      observed=sequence;
+     }
+     TimeUnit.NANOSECONDS.timedWait(changes,left);
+    }
+   }
+  }
+ }
  Stats verifiedStats(String book,String chapter,String version)throws Exception{
   JSONObject mapping=metadata(book,chapter);
   if(!version.equals(mapping.optString("item_version")))throw new IOException("正文版本已更新，请重试段评");
@@ -224,7 +300,7 @@ final class ParagraphCommentApi {
     retryScheduled=true;
    }else deferConfirmation(k,guarded,e.getClass().getSimpleName());
   }finally{
-   if(!retryScheduled){verifying.remove(k);confirmationSlots.release();}
+   if(!retryScheduled){verifying.remove(k);confirmationSlots.release();signalStats();}
   }
  }
  static String secure(String url){return url.startsWith("http://")?"https://"+url.substring(7):url;}

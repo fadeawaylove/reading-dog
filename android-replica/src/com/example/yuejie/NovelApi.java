@@ -50,15 +50,20 @@ final class NovelApi {
  }
  static boolean metadataCovers(JSONArray metadata,JSONArray directory){if(metadata==null||directory==null)return false;Set<String> ids=new HashSet<>();for(int i=0;i<metadata.length();i++)ids.add(metadata.optJSONObject(i).optString("id"));for(int i=0;i<directory.length();i++)if(!ids.contains(directory.optJSONObject(i).optString("id")))return false;return true;}
  synchronized JSONObject chapter(String book,String chapter)throws Exception{return chapter(book,chapter,false);}
- synchronized JSONObject chapter(String book,String chapter,boolean force)throws Exception{
+ JSONObject chapter(String book,String chapter,boolean force)throws Exception{return chapter(book,chapter,force,false);}
+ synchronized JSONObject chapter(String book,String chapter,boolean force,boolean entry)throws Exception{
    id(book);id(chapter);JSONObject cached=store.chapter(book,chapter);if(!force&&cached!=null&&!BodyImages.needsUpgrade(cached))return cached;
-   JSONObject result=fetchChapter(book,chapter);store.chapter(book,chapter,result);return result;
+   JSONObject result=fetchChapter(book,chapter,entry);
+   if(entry&&result.optBoolean("paragraph_mapping")&&!result.optString("item_version").isEmpty())
+    result.put("entry_mapping_version",result.getString("item_version"));
+   store.chapter(book,chapter,result);return result;
  }
- JSONObject fetchChapter(String book,String chapter)throws Exception{
+ JSONObject fetchChapter(String book,String chapter)throws Exception{return fetchChapter(book,chapter,false);}
+ JSONObject fetchChapter(String book,String chapter,boolean entry)throws Exception{
    id(book);id(chapter);
    NetworkWork.readingRequests.incrementAndGet();
    try{
-    return chapterFetcher==null?BackendClient.get(context,"/api/v1/books/"+book+"/chapters/"+chapter):chapterFetcher.fetch(book,chapter);
+    return chapterFetcher==null?BackendClient.get(context,"/api/v1/books/"+book+"/chapters/"+chapter+(entry?"?entry=true":"")):chapterFetcher.fetch(book,chapter);
    }finally{NetworkWork.readingRequests.decrementAndGet();}
  }
  // No direct upstream request remains. These methods exist only to make old test fixtures fail loudly if reused.

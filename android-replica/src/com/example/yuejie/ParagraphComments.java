@@ -51,15 +51,15 @@ final class ParagraphComments {
     try{
      ParagraphSnapshot saved=ParagraphSnapshot.cached(api,a.bookId,body);
      if(saved!=null||!online.getAsBoolean()){a.handler.post(()->finish(saved));return;}
-     a.handler.post(()->fetch(null));
+     a.handler.post(this::fetch);
     }catch(Exception e){a.handler.post(timeout);}
    });
   }
-  void fetch(JSONObject known){
+  void fetch(){
    if(!live())return;
    worker.enqueue(CommentExecutor.NEXT,this::live,()->{
     try{
-     JSONObject meta=known==null?api.metadata(a.bookId,id,this::live):known;
+     JSONObject meta=api.metadata(a.bookId,id,this::live);
      if(!live())return;
      if(!id.equals(meta.optString("id"))||!body.optString("text").equals(meta.optString("text"))||
          !body.optString("item_version").isEmpty()&&!body.optString("item_version").equals(meta.optString("item_version"))){
@@ -67,9 +67,8 @@ final class ParagraphComments {
      }
      ParagraphCommentApi.Stats result=api.readStats(a.bookId,id,meta.getString("item_version"),this::live);
      if(!live())return;
-     // A provisional zero is not a successful empty chapter. Finish this request
-     // within its original deadline, never schedule a refresh while reading.
-     if(result.verifying){a.handler.postDelayed(()->fetch(meta),1100);return;}
+     // A provisional response can never replace a confirmed snapshot.
+     if(result.verifying){a.handler.post(timeout);return;}
      ParagraphSnapshot value=new ParagraphSnapshot(meta,result.counts);
      a.handler.post(()->finish(value));
     }catch(Exception e){a.handler.post(timeout);}

@@ -21,7 +21,7 @@ final class BackendClient {
       con.setConnectTimeout(2000);
       con.setReadTimeout(2000);
     }
-    if(path.equals("/api/v1/comments/stats")||path.equals("/api/v1/comments/metadata")){
+    if(path.equals("/api/v1/comments/stats")||path.equals("/api/v1/comments/confirmed")||path.equals("/api/v1/comments/metadata")){
       con.setConnectTimeout((int)BubbleWindow.TIMEOUT);
       con.setReadTimeout((int)BubbleWindow.TIMEOUT);
     }

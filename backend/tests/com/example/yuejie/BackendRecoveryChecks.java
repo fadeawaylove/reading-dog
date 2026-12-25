@@ -86,13 +86,8 @@ public final class BackendRecoveryChecks {
    return new JSONObject().put("code",0).put("data",data).toString();
   });
   api.cache.put(ParagraphCommentApi.key("mapping","123","777","","",""),mapping);
-  long end=System.nanoTime()+TimeUnit.SECONDS.toNanos(6);
-  ParagraphCommentApi.Stats result;
-  do{
-   result=api.verifiedStats("123","777","v1");
-   if(!result.verifying())break;
-   Thread.sleep(50);
-  }while(System.nanoTime()<end);
+  ParagraphCommentApi.Stats result=api.confirmed("123","777","v1");
+  ok(result.counts().similar(api.verifiedStats("123","777","v1").counts()),"final counts match legacy verification");
   JSONObject counts=result.counts();
   ok(!result.verifying()&&counts.length()==4&&counts.optLong("8")==2&&counts.optLong("9")==1&&counts.optLong("1")==1&&counts.optLong("4")==1,
      "only exact references, including unique moves, reach bubbles: "+counts);
@@ -396,6 +391,41 @@ public final class BackendRecoveryChecks {
  });
  try{changing.revision("123","777",true);throw new AssertionError("mixed revision");}
  catch(java.io.IOException expected){ok(expected.getMessage().contains("正文版本已更新"),"mid-fetch change rejected");}
+ // Exercise cold entry using the same controlled chapter and directory fixtures.
+ CountDownLatch counting=new CountDownLatch(1);
+ AtomicInteger samples=new AtomicInteger(),reads=new AtomicInteger(),versions=new AtomicInteger();
+ NovelApi.Transport opening=(url,h,b)->{
+  if(url.contains("idea/list")){
+   samples.incrementAndGet();counting.countDown();
+   return new JSONObject().put("code",0).put("data",new JSONObject().put("data",new JSONObject())).toString();
+  }
+  if(url.contains("batch_full")){
+   reads.incrementAndGet();
+   if(!counting.await(2,TimeUnit.SECONDS))throw new AssertionError("statistics started too late");
+  }
+  if(url.contains("directory/all_items"))versions.incrementAndGet();
+  return wire.request(url,h,b);
+ };
+ LocalLibrary entryDb=new LocalLibrary();
+ ParagraphCommentApi entryApi=new ParagraphCommentApi(ctx,entryDb,opening);
+ NovelApi reader=new NovelApi(ctx,entryDb,opening);
+ JSONObject entered=entryApi.entry(reader,"123","777");
+ ok(entered.getString("item_version").equals("v1")&&entered.optBoolean("paragraph_mapping"),"versioned entry");
+ ok(versions.get()==2&&reads.get()==1,"one body bracketed by two version checks");
+ var zero=entryApi.confirmed("123","777","v1");
+ ok(!zero.verifying()&&zero.counts().length()==0&&samples.get()==2,"cold zero confirmed");
+ ok(entryApi.entry(reader,"123","777").similar(entered)&&reads.get()==1,"warm entry reuses verified body");
+ AtomicInteger changes=new AtomicInteger();
+ ParagraphCommentApi changedApi=new ParagraphCommentApi(ctx,entryDb,(url,h,b)->{
+  String raw=opening.request(url,h,b);
+  if(url.contains("directory/all_items")&&changes.incrementAndGet()>1)return raw.replace("v1","v2");
+  return raw;
+ });
+ JSONObject unstable=changedApi.entry(reader,"123","777");
+ ok(!unstable.has("item_version")&&unstable.getString("text").equals(entered.getString("text")),"version race keeps body unmarked");
+ ok(changedApi.cache.get(ParagraphCommentApi.key("mapping","123","777","","",""))==null,"mixed mapping never cached");
+ ParagraphCommentApi broken=new ParagraphCommentApi(ctx,entryDb,(url,h,b)->{throw new java.io.IOException("version unavailable");});
+ ok(broken.entry(reader,"123","777").getString("text").equals(entered.getString("text")),"version error cannot block reading");
  // Upstream returned HTTP 200 and a business error only on the chapter request.
  AtomicInteger failures=new AtomicInteger(1),attempts=new AtomicInteger();
  NovelApi.Transport errors=(url,h,body)->{

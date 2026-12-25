@@ -36,7 +36,7 @@ public final class Server {
     // Keep long-lived shelf streams off the workers serving reading and directory requests.
     ExecutorService streams=new ThreadPoolExecutor(0,8,30,TimeUnit.SECONDS,new SynchronousQueue<>());
     http.createContext("/",x->{
-      if(!x.getRequestURI().getPath().equals("/api/v1/shelf/stream")){server.handle(x);return;}
+      if(!x.getRequestURI().getPath().equals("/api/v1/shelf/stream")&&!x.getRequestURI().getPath().equals("/api/v1/comments/confirmed")){server.handle(x);return;}
       try{streams.execute(()->{try{server.handle(x);}catch(IOException ignored){x.close();}});}
       catch(RejectedExecutionException e){x.sendResponseHeaders(503,-1);x.close();}
     });http.setExecutor(new ThreadPoolExecutor(2,4,60,TimeUnit.SECONDS,new ArrayBlockingQueue<>(32),new ThreadPoolExecutor.CallerRunsPolicy()));http.start();
@@ -96,7 +96,9 @@ public final class Server {
         Matcher directory=Pattern.compile("^/api/v1/books/([0-9]+)/directory$").matcher(path);if(directory.matches()){Map<String,String> q=query(x.getRequestURI().getRawQuery());json(x,200,new JSONObject().put("items",novel.directory(directory.group(1),"true".equals(q.get("force")))));return;}
         Matcher versions=Pattern.compile("^/api/v1/books/([0-9]+)/versions$").matcher(path);
         if(versions.matches()){json(x,200,comments.versions(versions.group(1),false));return;}
-        Matcher chapter=Pattern.compile("^/api/v1/books/([0-9]+)/chapters/([0-9]+)$").matcher(path);if(chapter.matches()){json(x,200,publicJson(novel.chapter(chapter.group(1),chapter.group(2))));return;}
+        Matcher chapter=Pattern.compile("^/api/v1/books/([0-9]+)/chapters/([0-9]+)$").matcher(path);if(chapter.matches()){String book=chapter.group(1),id=chapter.group(2);
+          boolean entry="true".equals(query(x.getRequestURI().getRawQuery()).get("entry"));
+          json(x,200,publicJson(entry?comments.entry(novel,book,id):novel.chapter(book,id)));return;}
         if(path.equals("/api/v1/media")){Map<String,String> q=query(x.getRequestURI().getRawQuery());sendMedia(x,q.get("url"));return;}
         if(path.equals("/api/v1/time")){json(x,200,new JSONObject().put("server_time",System.currentTimeMillis()));return;}
         if(path.equals("/api/v1/updates/latest")){Path latest=data.resolve("releases/latest.json");if(!Files.isRegularFile(latest)){json(x,404,new JSONObject().put("error","暂未发布安装包"));return;}json(x,200,new JSONObject(Files.readString(latest)));return;}
@@ -137,6 +139,11 @@ public final class Server {
         json(x,200,publicJson(comments.revision(body.getString("book"),body.getString("chapter"),body.optBoolean("manual"))));return;
       }
       if(path.equals("/api/v1/comments/metadata")){json(x,200,comments.metadata(body.getString("book"),body.getString("chapter")));return;}
+      if(path.equals("/api/v1/comments/confirmed")){
+        var stats=comments.confirmed(body.getString("book"),body.getString("chapter"),body.getString("version"));
+        x.getResponseHeaders().set("X-Stats-Cache",stats.status());
+        json(x,200,stats.response(true));return;
+      }
       if(path.equals("/api/v1/comments/stats")){
         var stats=comments.verifiedStats(body.getString("book"),body.getString("chapter"),body.getString("version"));
         x.getResponseHeaders().set("X-Stats-Cache",stats.status());

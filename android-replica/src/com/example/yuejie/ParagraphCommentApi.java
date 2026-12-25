@@ -15,7 +15,14 @@ final class ParagraphCommentApi {
  static String withoutTerminators(String text){int end=text.length();while(end>0&&(text.charAt(end-1)=='\n'||text.charAt(end-1)=='\r'))end--;return text.substring(0,end);}
  JSONObject metadata(String book,String chapter)throws Exception{return metadata(book,chapter,()->true);}
  JSONObject metadata(String book,String chapter,java.util.function.BooleanSupplier active)throws Exception{
-   if(!active.getAsBoolean())throw new IOException("Cancelled");JSONObject existing=library.chapter(book,chapter);if(existing==null)throw new IOException("正文尚未加载");CommentStore.Entry cached=cache.get(key("mapping",book,chapter,"","",""));if(cached!=null&&!cached.stale&&(existing.optString("item_version").isEmpty()||existing.optString("item_version").equals(cached.value.optString("item_version")))&&cached.value.optString("text").equals(existing.optString("text")))return cached.value;
+   if(!active.getAsBoolean())throw new IOException("Cancelled");JSONObject existing=library.chapter(book,chapter);if(existing==null)throw new IOException("正文尚未加载");
+   if(chapter.equals(existing.optString("id"))&&existing.optBoolean("paragraph_mapping")
+       &&!existing.optString("item_version").isEmpty()&&existing.optJSONArray("paragraph_meta")!=null
+       &&existing.optString("item_version").equals(existing.optString("entry_mapping_version"))){
+    cache.put(key("mapping",book,chapter,"","",""),existing);
+    return existing;
+   }
+   CommentStore.Entry cached=cache.get(key("mapping",book,chapter,"","",""));if(cached!=null&&!cached.stale&&(existing.optString("item_version").isEmpty()||existing.optString("item_version").equals(cached.value.optString("item_version")))&&cached.value.optString("text").equals(existing.optString("text")))return cached.value;
    JSONObject fresh=(JSONObject)remote.call("comments/metadata",new JSONObject().put("book",book).put("chapter",chapter));if(!active.getAsBoolean())throw new IOException("Cancelled");if(!existing.optString("text").equals(fresh.optString("text")))throw new IOException("正文已更新，请重新打开章节后查看段评");cache.put(key("mapping",book,chapter,"","",""),fresh);return fresh;
  }
  static final class Stats {
@@ -26,7 +33,7 @@ final class ParagraphCommentApi {
   return readStats(book,chapter,version,()->true).counts;
  }
  Stats readStats(String book,String chapter,String version,java.util.function.BooleanSupplier active)throws Exception{
-  JSONObject response=(JSONObject)remote.call("comments/stats",new JSONObject().put("book",book)
+  JSONObject response=(JSONObject)remote.call("comments/confirmed",new JSONObject().put("book",book)
       .put("chapter",chapter).put("version",version).put("include_verification",true));
   // Older servers return just the numeric paragraph IDs. Only counts belong in the offline cache.
   boolean wrapped=response.has("counts");
