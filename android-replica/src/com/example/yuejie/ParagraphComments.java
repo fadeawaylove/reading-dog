@@ -57,7 +57,7 @@ final class ParagraphComments {
   }
   void fetch(){
    if(!live())return;
-   worker.enqueue(CommentExecutor.NEXT,this::live,()->{
+   worker.enqueue(CommentExecutor.BUBBLE,this::live,()->{
     try{
      JSONObject meta=api.metadata(a.bookId,id,this::live);
      if(!live())return;
