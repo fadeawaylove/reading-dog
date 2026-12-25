@@ -6,6 +6,8 @@ import java.util.concurrent.*;
 
 /** One refresh may span several visits to the home page. Never retain an Activity or a socket here. */
 final class ShelfRound {
+ // Reopening the shelf starts a new network generation even when the same books remain.
+ final String id=UUID.randomUUID().toString();
  final boolean manual;
  final Set<String> pending=Collections.newSetFromMap(new ConcurrentHashMap<String,Boolean>());
  ShelfRound(boolean manual,Collection<String> ids){
@@ -21,6 +23,7 @@ final class ShelfRound {
   });
   private final Set<HttpURLConnection> active=new HashSet<>();
   private boolean cancelled;
+  static void notifyServer(Runnable cancel){disconnects.execute(cancel);}
   synchronized void add(HttpURLConnection connection){
    if(cancelled)throw new CancellationException();
    active.add(connection);

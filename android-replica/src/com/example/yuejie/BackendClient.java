@@ -17,6 +17,10 @@ final class BackendClient {
   }
   static JSONObject request(Context c,String path,JSONObject body)throws Exception{
     HttpURLConnection con=open(c,ORIGIN+path);
+    if(path.equals("/api/v1/shelf/cancel")){
+      con.setConnectTimeout(2000);
+      con.setReadTimeout(2000);
+    }
     if(path.equals("/api/v1/comments/stats")||path.equals("/api/v1/comments/metadata")){
       con.setConnectTimeout((int)BubbleWindow.TIMEOUT);
       con.setReadTimeout((int)BubbleWindow.TIMEOUT);

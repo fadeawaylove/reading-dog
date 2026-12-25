@@ -14,6 +14,8 @@ final class ShelfRefresher implements AutoCloseable {
  interface Listener {void changed(String id);void complete(int updated,int failed);}
  final LocalLibrary library;
  final Batch batch;
+ interface Cancel {void send(String id)throws Exception;}
+ final Cancel cancel;
  final ExecutorService worker=Executors.newSingleThreadExecutor();
  final ShelfCatalogs catalogs=new ShelfCatalogs();
  final ShelfRound.Connections connections=new ShelfRound.Connections();
@@ -21,10 +23,18 @@ final class ShelfRefresher implements AutoCloseable {
  volatile boolean closed;
  boolean running;
 
- ShelfRefresher(LocalLibrary library,Batch batch){this.library=library;this.batch=batch;}
+ ShelfRefresher(LocalLibrary library,Batch batch){this(library,batch,id->{});}
+ ShelfRefresher(LocalLibrary library,Batch batch,Cancel cancel){
+  this.library=library;this.batch=batch;this.cancel=cancel;
+ }
  ShelfRefresher(LocalLibrary library){
   this.library=library;
   batch=this::check;
+  cancel=id->BackendClient.request(library.context,"/api/v1/shelf/cancel",new JSONObject().put("round",id));
+ }
+ void track(HttpURLConnection connection){
+  connection.setRequestProperty("X-Shelf-Round",round.id);
+  connections.add(connection);
  }
  void check(List<Book> books,boolean force,Submit submit)throws Exception{
   SharedPreferences details=library.context.getSharedPreferences("shelf_details",0);
@@ -38,7 +48,7 @@ final class ShelfRefresher implements AutoCloseable {
    request.put(book.id,force||last<=0||last>now||now-last>=ShelfPolicy.DAY);
   }
   HttpURLConnection con=BackendClient.open(library.context,BackendClient.ORIGIN+"/api/v1/shelf/stream");
-  connections.add(con);
+  track(con);
   try{
    con.setRequestMethod("POST");
    con.setDoOutput(true);
@@ -64,7 +74,7 @@ final class ShelfRefresher implements AutoCloseable {
    if(!download)return save(book,info,checked,full,details,now,null);
    NovelApi.id(id);
    HttpURLConnection connection=BackendClient.open(library.context,BackendClient.ORIGIN+"/api/v1/shelf/directory/"+id);
-   connections.add(connection);
+   track(connection);
    try{
     return catalogs.download(library.context.getCacheDir(),id,connection,
       items->save(book,info,checked,full,details,now,items));
@@ -145,6 +155,16 @@ final class ShelfRefresher implements AutoCloseable {
   return unfinished;
  }
  public synchronized void close(){
-  closed=true;worker.shutdownNow();catalogs.close();connections.close();
+  if(closed)return;
+  closed=true;
+  if(running&&round!=null){
+   final String id=round.id;
+   ShelfRound.Connections.notifyServer(()->{
+    for(int attempt=0;attempt<2;attempt++){
+     try{cancel.send(id);return;}catch(Exception unavailable){/* best effort, never block entry */}
+    }
+   });
+  }
+  worker.shutdownNow();catalogs.close();connections.close();
  }
 }

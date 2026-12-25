@@ -23,8 +23,10 @@ with tempfile.TemporaryDirectory(prefix="reading-dog-routes-") as folder:
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     try:
-        def request(path, body=None, auth=True):
+        def request(path, body=None, auth=True, task=None):
             headers = {"Authorization": "Bearer " + token} if auth else {}
+            if task:
+                headers["X-Shelf-Round"] = task
             req = urllib.request.Request(
                 f"http://127.0.0.1:{port}{path}", headers=headers,
                 data=None if body is None else json.dumps(body).encode(),
@@ -50,6 +52,15 @@ with tempfile.TemporaryDirectory(prefix="reading-dog-routes-") as folder:
         for route in ["chapters/revision", "comments/metadata", "comments/stats", "comments/page"]:
             assert request("/api/v1/" + route, {}, auth=False)[0] == 401, route
             assert request("/api/v1/" + route, {})[0] == 400, route
+        cancel = "/api/v1/shelf/cancel"
+        task = "a34118de-ec9d-4780-8016-365aa9a35dc0"
+        assert request(cancel, {"round": task}, auth=False)[0] == 401
+        assert request(cancel, {"round": "bad"})[0] == 400
+        for _ in range(2):
+            assert request(cancel, {"round": task}) == (200, {"cancelled": True})
+        assert request("/api/v1/shelf/stream", {"books": {"123": False}}, task=task)[0] == 409
+        assert request("/api/v1/shelf/directory/123", task=task)[0] == 409
+        print("PASS authenticated, idempotent shelf cancellation before stream and directory")
         assert request("/api/v1/media")[0] == 400
         assert request("/api/v1/sync", {
             "device": "route-fixture", "cursor": 0, "operations": []

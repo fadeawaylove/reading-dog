@@ -18,23 +18,37 @@ final class ShelfBatch {
     Thread t=new Thread(r,"shelf-parser");t.setDaemon(true);return t;
   });
   static CompletableFuture<JSONObject> fetch(NovelApi api,String id){
-    return fetch(id,"https://fanqienovel.com/page/"+id,12,html->api.parseDetail(id,html).raw);
+    return fetch(api,id,new ShelfTasks.Scope());
   }
-  static CompletableFuture<JSONObject> directory(NovelApi api,String id){
-    return fetch(id,NovelApi.directoryUrl(id),25,json->new JSONObject().put("book_id",id).put("items",api.parseDirectory(id,json)));
+  static CompletableFuture<JSONObject> fetch(NovelApi api,String id,ShelfTasks.Scope scope){
+    return fetch(id,"https://fanqienovel.com/page/"+id,12,html->api.parseDetail(id,html).raw,scope);
+  }
+  static CompletableFuture<JSONObject> directory(NovelApi api,String id,ShelfTasks.Scope scope){
+    return fetch(id,NovelApi.directoryUrl(id),25,json->new JSONObject().put("book_id",id).put("items",api.parseDirectory(id,json,scope)),scope);
   }
   interface Parser {JSONObject parse(String text)throws Exception;}
   static CompletableFuture<JSONObject> fetch(String id,String url,int seconds,Parser parser){
+    return fetch(id,url,seconds,parser,new ShelfTasks.Scope());
+  }
+  static CompletableFuture<JSONObject> fetch(String id,String url,int seconds,Parser parser,ShelfTasks.Scope scope){
     HttpRequest.Builder request=HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofSeconds(seconds));
     NovelApi.webHeaders(id).forEach(request::setHeader);
     request.setHeader("Accept-Encoding","gzip");
-    return client.sendAsync(request.build(),HttpResponse.BodyHandlers.ofByteArray()).thenApplyAsync(response->{
+    var transfer=scope.start(()->client.sendAsync(request.build(),HttpResponse.BodyHandlers.ofByteArray()));
+    var parsed=scope.start(()->transfer.thenApplyAsync(response->{
+      scope.check();
       if(response.statusCode()!=200)throw new IllegalStateException();
       try(InputStream raw=new ByteArrayInputStream(response.body());
           InputStream in="gzip".equalsIgnoreCase(response.headers().firstValue("Content-Encoding").orElse(""))?new GZIPInputStream(raw):raw){
-        return parser.parse(new String(in.readAllBytes(),StandardCharsets.UTF_8));
+        String text=new String(in.readAllBytes(),StandardCharsets.UTF_8);
+        scope.check();
+        JSONObject result=parser.parse(text);
+        scope.check();
+        return result;
       }catch(Exception e){throw new CompletionException(e);}
-    },parsers);
+    },parsers));
+    parsed.whenComplete((value,error)->{if(parsed.isCancelled())transfer.cancel(true);});
+    return parsed;
   }
   interface Sink {void send(JSONObject book)throws IOException;}
 
@@ -62,7 +76,7 @@ final class ShelfBatch {
         CompletableFuture<JSONObject> job=lookup.apply(id);
         jobs.put(id,job);
         job.whenComplete((value,error)->ready.add(id));
-      }catch(RuntimeException ignored){}
+      }catch(CancellationException stopped){break;}catch(RuntimeException ignored){}
     }
     try{
       while(!jobs.isEmpty()){

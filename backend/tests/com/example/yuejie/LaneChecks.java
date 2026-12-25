@@ -1,6 +1,37 @@
 package com.example.yuejie;
 import java.util.*;import java.util.concurrent.*;
 public final class LaneChecks {
+ static void cancellationChecks()throws Exception{
+  ShelfTasks registry=new ShelfTasks();
+  String id=UUID.randomUUID().toString();
+  var first=registry.get(id);
+  var other=registry.get(UUID.randomUUID().toString());
+  var survivor=other.start(()->new CompletableFuture<String>());
+  try(var server=new java.net.ServerSocket(0,4,java.net.InetAddress.getByName("127.0.0.1"))){
+   server.setSoTimeout(4000);
+   String url="http://127.0.0.1:"+server.getLocalPort()+"/";
+   var a=ShelfBatch.fetch("1",url+"summary",12,org.json.JSONObject::new,first);
+   var b=ShelfBatch.fetch("2",url+"directory",25,org.json.JSONObject::new,first);
+   try(var one=server.accept();var two=server.accept()){
+    for(var socket:List.of(one,two)){
+     socket.setSoTimeout(3000);
+     var reader=new java.io.BufferedReader(new java.io.InputStreamReader(socket.getInputStream()));
+     while(!reader.readLine().isEmpty()){}
+    }
+    registry.get(id).cancel();
+    for(var socket:List.of(one,two)){
+     try{if(socket.getInputStream().read()!=-1)throw new AssertionError("upstream still connected");}
+     catch(java.net.SocketException reset){}
+    }
+   }
+   if(!a.isCompletedExceptionally()||!b.isCompletedExceptionally()||!first.idle())throw new AssertionError();
+   try{ShelfBatch.fetch("3",url+"late",12,org.json.JSONObject::new,registry.get(id));throw new AssertionError();}
+   catch(CancellationException expected){}
+   registry.get(id).cancel();
+   if(!survivor.complete("ok")||!other.idle())throw new AssertionError("other round interrupted");
+   System.out.println("PASS two real upstream sockets closed, late requests refused, other round unaffected");
+  }
+ }
  static void catalogChecks()throws Exception{
   com.sun.net.httpserver.HttpServer upstream=com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1",0),0);
   ExecutorService pool=Executors.newCachedThreadPool();
@@ -63,6 +94,7 @@ public final class LaneChecks {
   if(!delivered.isEmpty())throw new AssertionError("failed book emitted");
   System.out.println("PASS 23 shelf updates delivered before slow failure");
   catalogChecks();
+  cancellationChecks();
   RequestLanes lanes=new RequestLanes();ExecutorService threads=Executors.newFixedThreadPool(4);List<String> order=Collections.synchronizedList(new ArrayList<>());
   try(RequestLanes.Lease slow=lanes.enter(true,2)){
    Future<?> body=threads.submit(()->{try(RequestLanes.Lease ignored=lanes.enter(false,0)){order.add("body");}catch(Exception e){throw new RuntimeException(e);}});body.get(1,TimeUnit.SECONDS);

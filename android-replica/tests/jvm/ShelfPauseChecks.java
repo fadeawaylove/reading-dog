@@ -13,7 +13,8 @@ final class LocalLibrary {
  List<Book> books(boolean recent){return new ArrayList<>(shelf);}
  boolean contains(String id){return book(id)!=null;}
  Book book(String id){for(Book b:shelf)if(b.id.equals(id))return b;return null;}
- long checkedAt(String id){return System.currentTimeMillis();}
+ final long lastCheck=System.currentTimeMillis();
+ long checkedAt(String id){return lastCheck;}
  JSONArray directory(String id){throw new AssertionError();}
  void directory(String id,JSONArray data){throw new AssertionError();}
  void updateBook(Book book){throw new AssertionError();}
@@ -52,17 +53,26 @@ public final class ShelfPauseChecks {
    try{new CountDownLatch(1).await();}finally{stopped.countDown();}
   };
   ShelfRound resume;
-  try(ShelfRefresher service=new ShelfRefresher(library,first)){
+  AtomicInteger sends=new AtomicInteger();
+  BlockingQueue<String> attempts=new LinkedBlockingQueue<>();
+  try(ShelfRefresher service=new ShelfRefresher(library,first,id->{
+   attempts.add(id);if(sends.incrementAndGet()==1)throw new java.io.IOException();
+  })){
    SocketProbe stream=new SocketProbe(),directory=new SocketProbe(),finished=new SocketProbe();
-   service.connections.add(stream);service.connections.add(directory);
+
    service.connections.add(finished);service.connections.remove(finished);
    check(service.refresh(true,listener));
+   service.track(stream);service.track(directory);
+   check(service.round.id.equals(stream.getRequestProperty("X-Shelf-Round")));
+   check(service.round.id.equals(directory.getRequestProperty("X-Shelf-Round")));
    check(started.await(2,TimeUnit.SECONDS));
    long limit=System.nanoTime()+TimeUnit.SECONDS.toNanos(2);
    while(NovelApi.MAIN.callbacks.isEmpty()&&System.nanoTime()<limit)Thread.sleep(5);
    check(!NovelApi.MAIN.callbacks.isEmpty());
    resume=service.pause();
    check(stopped.await(2,TimeUnit.SECONDS));
+   check(resume.id.equals(attempts.poll(2,TimeUnit.SECONDS)));
+   check(resume.id.equals(attempts.poll(2,TimeUnit.SECONDS)));
    check(stream.disconnected.await(2,TimeUnit.SECONDS)&&directory.disconnected.await(2,TimeUnit.SECONDS));
    check(finished.disconnected.getCount()==1);
    try{service.connections.add(finished);throw new AssertionError();}catch(CancellationException expected){}
@@ -75,11 +85,13 @@ public final class ShelfPauseChecks {
    check(force);for(Book b:books)submit.add(b,book->checked.add(book.id));
   })){
    check(next.refresh(resume.manual,resume,listener));
+   check(!next.round.id.equals(resume.id));
    next.worker.submit(()->{}).get(3,TimeUnit.SECONDS);
    NovelApi.MAIN.drain();
    check(checked.equals(new HashSet<>(Arrays.asList("2","3")))&&callbacks.get()==3);
    check(!next.refresh(false,listener));
   }
-  System.out.println("PASS stream and catalog cancellation, stale callbacks, retry, manual resume, removal and TTL");
+  check(attempts.isEmpty()&&sends.get()==2);
+  System.out.println("PASS round identity, cancel retry, stream and catalog cancellation, stale callbacks, retry, manual resume, removal and TTL");
  }
 }

@@ -12,6 +12,7 @@ import java.util.regex.*;
 import org.json.*;
 
 public final class Server {
+  final ShelfTasks shelfTasks=new ShelfTasks();
   final byte[] token;
   final Path data;
   final String origin;
@@ -76,9 +77,12 @@ public final class Server {
       if(x.getRequestMethod().equals("GET")){
         Matcher catalog=Pattern.compile("^/api/v1/shelf/directory/([0-9]+)$").matcher(path);
         if(catalog.matches()){
-          ShelfBatch.directory(novel,catalog.group(1)).whenCompleteAsync((result,error)->{
+          ShelfTasks.Scope scope=shelfTasks.get(x.getRequestHeaders().getFirst("X-Shelf-Round"));
+          if(scope.cancelled()){json(x,409,new JSONObject().put("error","刷新已取消"));return;}
+          ShelfBatch.directory(novel,catalog.group(1),scope).whenCompleteAsync((result,error)->{
             try{
-              if(error==null)json(x,200,result);
+              if(scope.cancelled())json(x,409,new JSONObject().put("error","刷新已取消"));
+              else if(error==null)json(x,200,result);
               else json(x,502,new JSONObject().put("error","目录加载失败"));
             }catch(IOException disconnected){
               // The phone disconnected before delivery.
@@ -101,14 +105,21 @@ public final class Server {
       }
       if(!x.getRequestMethod().equals("POST")){json(x,405,new JSONObject().put("error","请求方法无效"));return;}
       JSONObject body=new JSONObject(new String(readLimited(x.getRequestBody(),2*1024*1024),java.nio.charset.StandardCharsets.UTF_8));
+      if(path.equals("/api/v1/shelf/cancel")){
+        shelfTasks.get(body.getString("round")).cancel();
+        json(x,200,new JSONObject().put("cancelled",true));return;
+      }
       if(path.equals("/api/v1/shelf/stream")){
+        ShelfTasks.Scope scope=shelfTasks.get(x.getRequestHeaders().getFirst("X-Shelf-Round"));
+        if(scope.cancelled()){json(x,409,new JSONObject().put("error","刷新已取消"));return;}
         JSONObject books=body.getJSONObject("books");
         ShelfBatch.validate(books);
         x.getResponseHeaders().set("Content-Type","application/x-ndjson; charset=utf-8");
         x.getResponseHeaders().set("Cache-Control","no-store");
         x.sendResponseHeaders(200,0);
         try(OutputStream out=x.getResponseBody()){
-          ShelfBatch.deliver(books,id->ShelfBatch.fetch(novel,id),book->{
+          ShelfBatch.deliver(books,id->ShelfBatch.fetch(novel,id,scope),book->{
+            if(scope.cancelled())throw new IOException("刷新已取消");
             JSONObject safe;
             try{safe=publicJson(book);}catch(Exception malformed){return;}
             out.write((safe.toString()+"\n").getBytes(java.nio.charset.StandardCharsets.UTF_8));
@@ -134,7 +145,8 @@ public final class Server {
       if(path.equals("/api/v1/comments/page")){json(x,200,publicJson(comments.comments(body.getString("book"),body.getString("chapter"),body.getString("version"),body.getString("paragraph"),body.optString("cursor"),body.getString("expected"))));return;}
       if(path.matches("^/api/v1/books/[0-9]+/page-metadata$")){json(x,200,new JSONObject().put("items",novel.pageMetadata(body.getString("book"),body.getJSONArray("directory"))));return;}
       json(x,404,new JSONObject().put("error","接口不存在"));
-    }catch(IllegalArgumentException|JSONException e){json(x,400,new JSONObject().put("error","请求参数无效"));}
+    }catch(CancellationException e){json(x,409,new JSONObject().put("error","刷新已取消"));}
+    catch(IllegalArgumentException|JSONException e){json(x,400,new JSONObject().put("error","请求参数无效"));}
     catch(Exception e){System.err.println("request failed "+(path.startsWith("/install/")?"/install/[redacted]":path)+" "+e.getClass().getSimpleName());json(x,502,new JSONObject().put("error",e instanceof IOException&&e.getMessage()!=null&&!e.getMessage().contains("http")?e.getMessage():"服务暂不可用，请稍后重试"));}
     finally{if(!deferred)x.close();}
   }
