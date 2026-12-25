@@ -50,6 +50,19 @@ public final class CommentPrefetchChecks extends Instrumentation {
   ui(()->{comments.snapshots.clear();reader.open(0,0);});ready();
   ok(requests.get()==2&&comments.counts.size()==80,"expired cache waits for confirmed counts before opening");
   ReaderPaginator layout=reader.surface.frame.layout;
+  ReaderSurface.Frame displayed=reader.surface.frame;
+  int originalAnchor=reader.anchor;
+  int originalToken=reader.loadToken;
+  ParagraphSnapshot expired=new ParagraphSnapshot(comments.current.metadata,comments.current.stats,1);
+  comments.api.cache.getWritableDatabase().execSQL("UPDATE cache SET updated=1 WHERE k=?",new Object[]{key});
+  ui(()->{
+   comments.current=expired;comments.snapshots.put(CHAPTER,expired);comments.online=()->false;
+   callActivityOnPause(reader);callActivityOnResume(reader);
+  });ready();
+  ok(reader.loadToken==originalToken&&reader.surface.frame==displayed&&reader.anchor==originalAnchor,"unlock after expiry keeps original page without reopening");
+  ok(comments.current==expired&&comments.counts.size()==80&&requests.get()==2,"offline unlock preserves visible bubbles");
+  ui(()->{comments.online=()->true;callActivityOnPause(reader);callActivityOnResume(reader);});ready();
+  ok(reader.loadToken==originalToken&&requests.get()==2&&comments.current==expired,"online unlock does not refresh expired bubbles");
   ui(()->{reader.commit(reader.adjacent(1));reader.commit(reader.adjacent(-1));comments.networkRecovered();});
   ok(reader.surface.frame.layout==layout&&requests.get()==2&&ahead.get()==0,"turning and network recovery never refresh the reading chapter");
   int last=layout.pages.size()-1;
@@ -68,7 +81,9 @@ public final class CommentPrefetchChecks extends Instrumentation {
   slow.countDown();comments.worker.submit(()->{}).get(5,TimeUnit.SECONDS);waitForIdleSync();
   ok(comments.counts.isEmpty()&&reader.surface.frame==before&&reader.anchor==anchor&&op.equals(version()),"late response cannot change current frame or progress");
   ui(()->{callActivityOnPause(reader);callActivityOnResume(reader);});ready();
-  ok(requests.get()==4&&comments.counts.size()==80&&reader.anchor==anchor,"resume fetches missing snapshot at same position");
+  ok(requests.get()==3&&comments.counts.isEmpty()&&reader.surface.frame==before&&reader.anchor==anchor,"unlock does not retry a timed-out chapter");
+  ui(()->reader.open(0,0));ready();
+  ok(requests.get()==4&&comments.counts.size()==80,"real reentry requests missing snapshot");
   ui(()->reader.open(0,0));ready();
   ok(requests.get()==4,"reopening within five minutes reuses confirmed counts");
   comments.api.remote=this::remote;

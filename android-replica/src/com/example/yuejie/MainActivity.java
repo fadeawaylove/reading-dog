@@ -29,13 +29,51 @@ public class MainActivity extends Activity {
     getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR|(Build.VERSION.SDK_INT>=26?View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR:0));
     getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
     shelfRefresher=new ShelfRefresher(library);buildHome();
-    if(state!=null){String saved=state.getString("query","");input.setText(saved);if(state.getBoolean("searching",false)&&!saved.isEmpty())submit();}
+    if(state!=null){
+      ArrayList<String> remaining=state.getStringArrayList("shelf_pending");
+      if(remaining!=null)interruptedShelf=new ShelfRound(state.getBoolean("shelf_manual"),remaining);
+      restartManual=state.getBoolean("shelf_queued");
+      String saved=state.getString("query","");input.setText(saved);if(state.getBoolean("searching",false)&&!saved.isEmpty())submit();}
   }
-  final Runnable syncChanged=()->{if(list!=null&&!isFinishing()&&!isDestroyed())render();};
-  @Override protected void onPause(){SyncEngine.listeners.remove(syncChanged);super.onPause();}
-  @Override protected void onResume(){super.onResume();SyncEngine.listeners.add(syncChanged);if(list!=null){render();refreshShelf(false);}}
+  ShelfRound interruptedShelf;
+  boolean homeVisible,restartManual;
+  final Runnable syncChanged=()->{if(homeVisible&&list!=null&&!isFinishing()&&!isDestroyed())render();};
+  @Override protected void onPause(){
+    homeVisible=false;
+    SyncEngine.listeners.remove(syncChanged);
+    refreshGeneration++;
+    if(shelfRefresher!=null)interruptedShelf=shelfRefresher.pause();
+    restartManual=queuedManual;
+    queuedManual=manualRefresh=shelfRefreshing=false;
+    shelfRefreshMessage="";
+    super.onPause();
+  }
+  @Override protected void onResume(){
+    super.onResume();
+    homeVisible=true;
+    SyncEngine.listeners.add(syncChanged);
+    if(shelfRefresher==null||shelfRefresher.closed)shelfRefresher=new ShelfRefresher(library);
+    ShelfRound resume=interruptedShelf;
+    interruptedShelf=null;
+    boolean force=restartManual;
+    restartManual=false;
+    if(list!=null){
+      render();
+      if(!force&&resume!=null)refreshShelf(resume.manual,resume);
+      else refreshShelf(force);
+    }
+  }
   @Override protected void onDestroy(){generation++;if(shelfRefresher!=null)shelfRefresher.close();super.onDestroy();}
-  @Override protected void onSaveInstanceState(Bundle state){state.putString("query",input.getText().toString());state.putBoolean("searching",searching);super.onSaveInstanceState(state);}
+  @Override protected void onSaveInstanceState(Bundle state){
+    state.putString("query",input.getText().toString());
+    state.putBoolean("searching",searching);
+    if(interruptedShelf!=null){
+      state.putStringArrayList("shelf_pending",new ArrayList<>(interruptedShelf.pending));
+      state.putBoolean("shelf_manual",interruptedShelf.manual);
+    }
+    state.putBoolean("shelf_queued",restartManual);
+    super.onSaveInstanceState(state);
+  }
 
   void buildHome(){
     root=col(this);root.setBackgroundColor(HOME_PAPER);root.setFitsSystemWindows(true);setContentView(root);
@@ -82,19 +120,20 @@ public class MainActivity extends Activity {
       }
     }
   }
-  void refreshShelf(boolean force){
-    if(shelfRefresher==null)return;
+  void refreshShelf(boolean force){refreshShelf(force,null);}
+  void refreshShelf(boolean force,ShelfRound resume){
+    if(!homeVisible||shelfRefresher==null)return;
     if(shelfRefreshing){
       if(force&&!manualRefresh){queuedManual=true;manualRefresh=true;updateRefreshStatus();}
       return;
     }
-    if(force)SyncEngine.schedule(this,0);
+    if(force&&resume==null)SyncEngine.schedule(this,0);
     shelfRefreshMessage="";
     final int token=++refreshGeneration;
-    shelfRefreshing=shelfRefresher.refresh(force,new ShelfRefresher.Listener(){
-      public void changed(String id){refreshBook(id);}
+    shelfRefreshing=shelfRefresher.refresh(force,resume,new ShelfRefresher.Listener(){
+      public void changed(String id){if(homeVisible&&token==refreshGeneration)refreshBook(id);}
       public void complete(int updated,int failed){
-        if(isDestroyed()||isFinishing())return;
+        if(!homeVisible||token!=refreshGeneration||isDestroyed()||isFinishing())return;
         manualRefresh=shelfRefreshing=false;
         if(queuedManual){queuedManual=false;refreshShelf(true);return;}
         if(!force)return;

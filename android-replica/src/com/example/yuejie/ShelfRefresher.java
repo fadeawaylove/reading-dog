@@ -16,6 +16,8 @@ final class ShelfRefresher implements AutoCloseable {
  final Batch batch;
  final ExecutorService worker=Executors.newSingleThreadExecutor();
  final ShelfCatalogs catalogs=new ShelfCatalogs();
+ final ShelfRound.Connections connections=new ShelfRound.Connections();
+ ShelfRound round;
  volatile boolean closed;
  boolean running;
 
@@ -30,11 +32,13 @@ final class ShelfRefresher implements AutoCloseable {
   JSONObject request=new JSONObject();
   long now=System.currentTimeMillis();
   for(Book book:books){
+   if(closed)throw new CancellationException();
    initial.put(book.id,library.checkedAt(book.id));
    long last=details.getLong(book.id,0);
    request.put(book.id,force||last<=0||last>now||now-last>=ShelfPolicy.DAY);
   }
   HttpURLConnection con=BackendClient.open(library.context,BackendClient.ORIGIN+"/api/v1/shelf/stream");
+  connections.add(con);
   try{
    con.setRequestMethod("POST");
    con.setDoOutput(true);
@@ -50,7 +54,7 @@ final class ShelfRefresher implements AutoCloseable {
      submit.add(target,book->apply(book,info,initial.get(book.id),request.getBoolean(book.id),details,now));
     });
    }
-  }finally{con.disconnect();}
+  }finally{connections.remove(con);con.disconnect();}
  }
  boolean apply(Book book,JSONObject info,long checked,boolean full,SharedPreferences details,long now)throws Exception{
    String id=book.id;
@@ -60,8 +64,11 @@ final class ShelfRefresher implements AutoCloseable {
    if(!download)return save(book,info,checked,full,details,now,null);
    NovelApi.id(id);
    HttpURLConnection connection=BackendClient.open(library.context,BackendClient.ORIGIN+"/api/v1/shelf/directory/"+id);
-   return catalogs.download(library.context.getCacheDir(),id,connection,
-     items->save(book,info,checked,full,details,now,items));
+   connections.add(connection);
+   try{
+    return catalogs.download(library.context.getCacheDir(),id,connection,
+      items->save(book,info,checked,full,details,now,items));
+   }finally{connections.remove(connection);}
  }
  boolean save(Book book,JSONObject info,long checked,boolean full,SharedPreferences details,long now,JSONArray fresh)throws Exception{
    String id=book.id;
@@ -70,6 +77,7 @@ final class ShelfRefresher implements AutoCloseable {
     if(closed||current==null||library.checkedAt(id)!=checked)return false;
     JSONArray local=fresh==null?null:library.directory(id);
     boolean changed=fresh!=null&&(local==null||!fresh.toString().equals(local.toString()));
+    if(closed)return false;
     if(changed||checked==0)library.directory(id,fresh);
     else library.markChecked(id);
     if(full){
@@ -80,15 +88,25 @@ final class ShelfRefresher implements AutoCloseable {
       changed|=ShelfPolicy.visibleChange(current,next);
      }
     }
+    round.completed(id);
     return changed;
    }
  }
  synchronized boolean refresh(boolean force,Listener listener){
+  return refresh(force,null,listener);
+ }
+ synchronized boolean refresh(boolean force,ShelfRound resume,Listener listener){
   if(closed||running)return false;
   List<Book> work=new ArrayList<>();
   long now=System.currentTimeMillis();
-  for(Book b:library.books(true))if(force||ShelfPolicy.due(b,library.checkedAt(b.id),now))work.add(b);
+  List<String> ids=new ArrayList<>();
+  for(Book b:library.books(true)){
+   boolean needed=resume!=null?resume.needs(b.id):force||ShelfPolicy.due(b,library.checkedAt(b.id),now);
+   if(!needed)continue;
+   work.add(b);ids.add(b.id);
+  }
   if(work.isEmpty())return false;
+  round=new ShelfRound(force,ids);
   running=true;
   worker.execute(()->run(work,force,listener));
   return true;
@@ -99,8 +117,11 @@ final class ShelfRefresher implements AutoCloseable {
    List<Future<?>> submitted=new ArrayList<>();
    try{
     batch.check(work,force,(book,source)->submitted.add(catalogs.submit(()->{
-     if(!closed&&library.contains(book.id)&&source.refresh(book)&&!closed)
-      NovelApi.MAIN.post(()->{if(!closed)listener.changed(book.id);});
+     if(closed)throw new CancellationException();
+     boolean changed=library.contains(book.id)&&source.refresh(book);
+     if(closed)throw new CancellationException();
+     round.completed(book.id);
+     if(changed)NovelApi.MAIN.post(()->{if(!closed)listener.changed(book.id);});
      return null;
     })));
    }catch(Exception interruptedStream){
@@ -118,5 +139,12 @@ final class ShelfRefresher implements AutoCloseable {
    if(!closed)NovelApi.MAIN.post(()->{if(!closed)listener.complete(ok,work.size()-ok);});
   }
  }
- public synchronized void close(){closed=true;worker.shutdownNow();catalogs.close();}
+ synchronized ShelfRound pause(){
+  ShelfRound unfinished=running?round:null;
+  close();
+  return unfinished;
+ }
+ public synchronized void close(){
+  closed=true;worker.shutdownNow();catalogs.close();connections.close();
+ }
 }
