@@ -28,7 +28,7 @@ public final class BubbleWindowChecks {
   window.entered();
   check(window.beginPrefetch("next",0,1),"one-page chapter");
   JSONObject body=new JSONObject().put("id","book-chapter").put("text","body").put("item_version","a")
-    .put("paragraph_meta",new JSONArray().put(new JSONObject().put("id","0").put("start",0)));
+    .put("paragraph_meta",new JSONArray().put(new JSONObject().put("id","0").put("start",0).put("end",4).put("text","body")));
   long time=System.currentTimeMillis();
   ParagraphSnapshot saved=new ParagraphSnapshot(body,new JSONObject().put("0",9),time-300001);
   check(!saved.fresh(body)&&Long.valueOf(9).equals(saved.counts.get(0)),"expiry preserves displayed counts");
@@ -38,6 +38,15 @@ public final class BubbleWindowChecks {
   check(!empty.fresh(changed.put("item_version","b")),"same text, different version");
   check(!empty.fresh(changed.put("item_version","a").put("text","new")),"new text, same version");
   check(!empty.fresh(changed.put("text","body").put("id","other")),"different chapter");
+  JSONObject malformed=new JSONObject(body.toString());
+  JSONObject row=malformed.getJSONArray("paragraph_meta").getJSONObject(0);
+  row.put("text","else");
+  check(new ParagraphSnapshot(malformed,saved.stats).counts.isEmpty(),"a matching chapter alone cannot authorize a wrong quote");
+  row.put("text","body").put("start",1);
+  check(new ParagraphSnapshot(malformed,saved.stats).counts.isEmpty(),"wrong paragraph offset rejected");
+  row.put("start",0);
+  malformed.put("text","body\n\nbody").getJSONArray("paragraph_meta").put(new JSONObject(row.toString()).put("start",6).put("end",10));
+  check(new ParagraphSnapshot(malformed,saved.stats).counts.isEmpty(),"duplicate paragraph identifiers rejected");
   CommentExecutor worker=new CommentExecutor();
   NetworkWork.readingRequests.incrementAndGet();
   try{

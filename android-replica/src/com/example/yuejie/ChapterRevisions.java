@@ -275,7 +275,7 @@ final class ChapterRevisions {
     if(sameLayout&&pos==a.index&&prev.optString("item_version").isEmpty()
         &&(a.comments.current==null||a.comments.current.matches(fresh))&&!a.comments.mappingStale){
      a.chapter=fresh;a.chapters.put(pos,fresh);
-     if(a.settings.comments)a.comments.session.remember(fresh,a.comments.current);
+     if(a.settings.comments)a.comments.session.remember(fresh,a.comments.current,a.comments.reserved(prev));
      continue;
     }
     if(pos==a.index&&!explicit){

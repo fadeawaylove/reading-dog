@@ -14,7 +14,23 @@ final class ParagraphSnapshot {
   this.updated=updated;
   this.metadata=metadata;this.stats=stats;Map<Integer,Long> out=new HashMap<>();
   JSONArray paragraphs=metadata.optJSONArray("paragraph_meta");
-  for(int i=0;paragraphs!=null&&i<paragraphs.length();i++){JSONObject p=paragraphs.optJSONObject(i);if(p==null)continue;long count=stats.optLong(p.optString("id"));if(count>0)out.put(p.optInt("start"),count);}
+  // A general placeholder is never evidence of a match. Reject ambiguous or displaced mappings.
+  String text=metadata.optString("text");
+  Set<String> ids=new HashSet<>();
+  int expected=0;
+  for(int i=0;paragraphs!=null&&i<paragraphs.length();i++){
+   JSONObject p=paragraphs.optJSONObject(i);
+   if(p==null){out.clear();break;}
+   String id=p.optString("id"),quote=p.optString("text");
+   int start=p.optInt("start",-1),end=p.optInt("end",-1);
+   if(id.isEmpty()||!ids.add(id)||quote.isEmpty()||start!=expected||end!=start+quote.length()
+      ||!text.startsWith(quote,start)||(end<text.length()&&!text.startsWith("\n\n",end))){
+    out.clear();break;
+   }
+   long count=stats.optLong(id);
+   if(count>0)out.put(start,count);
+   expected=end+2;
+  }
   counts=Collections.unmodifiableMap(out);
  }
  boolean fresh(JSONObject body){return BubbleWindow.fresh(updated,System.currentTimeMillis())&&matches(body);}

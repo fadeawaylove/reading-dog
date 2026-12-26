@@ -9,7 +9,8 @@ public final class CommentPrefetchChecks extends Instrumentation {
  final Map<String,AtomicInteger> calls=new ConcurrentHashMap<>();final Map<String,CountDownLatch> held=new ConcurrentHashMap<>(),entered=new ConcurrentHashMap<>();
  volatile boolean offline,invalidVersion;volatile String backendVersion="v1";volatile String shortParagraph="";final AtomicInteger validations=new AtomicInteger();final Set<String> fail=new HashSet<>();JSONObject body,nextBody,statistics;JSONArray directory;int active,maxActive;
  interface Condition{boolean get();}
- public void onCreate(Bundle args){super.onCreate(args);start();}
+ boolean measure;
+ public void onCreate(Bundle args){super.onCreate(args);measure=args!=null&&"1".equals(args.getString("measure"));start();}
  void ui(Runnable work){runOnMainSync(work);waitForIdleSync();}
  void ok(boolean yes,String label){if(!yes)throw new AssertionError(label);checks++;Bundle b=new Bundle();b.putString("stream","PASS "+label+"\n");sendStatus(0,b);}
  void until(Condition condition,String label)throws Exception{long until=SystemClock.elapsedRealtime()+15000;while(SystemClock.elapsedRealtime()<until){boolean[] result={false};ui(()->result[0]=condition.get());if(result[0])return;Thread.sleep(20);}throw new AssertionError("Timeout: "+label);}
@@ -31,14 +32,110 @@ public final class CommentPrefetchChecks extends Instrumentation {
   c.getSharedPreferences("page_metadata",0).edit().putString(BOOK,new JSONArray().put(new JSONObject().put("id",CHAPTER).put("word_count",body.getString("text").length())).put(new JSONObject().put("id",NEXT).put("word_count",nextBody.getString("text").length())).toString()).commit();
   reader=(ReaderActivity)startActivitySync(new Intent(c,ReaderActivity.class).putExtra("book_id",BOOK).putExtra("book_name","Comments fixture").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));ui(()->{reader.directorySource=(b,f)->directory;reader.source=(b,ch)->library.chapter(b,ch);});ready();until(()->reader.comments.metadata!=null&&reader.comments.stats!=null,"cached mapping");comments=reader.comments;comments.worker.submit(()->{}).get(5,TimeUnit.SECONDS);comments.online=()->true;comments.api.remote=this::remote;SyncEngine engine=SyncEngine.get(c);engine.schedule(0);engine.worker.submit(()->{}).get(5,TimeUnit.SECONDS);
  }
+ // Identical harness for the old and new APKs. Measure a real drawing traversal, not just completion of open().
+ void coldTrials()throws Exception{
+  int trial=0;
+  for(int delay:new int[]{0,3000,3000,3000,5500}){
+   String id="99700"+(++trial);
+   JSONObject value=content(id).put("entry_mapping_version","v1");
+   JSONArray one=new JSONArray().put(new JSONObject().put("id",id).put("title","测试"));
+   AtomicLong start=new AtomicLong(),received=new AtomicLong(),draw=new AtomicLong(),bubble=new AtomicLong();
+   AtomicInteger requests=new AtomicInteger();
+   CountDownLatch returned=new CountDownLatch(1);
+   comments.api.remote=(method,request)->{
+    if(!"comments/confirmed".equals(method)||!id.equals(request.optString("chapter")))throw new IOException(method);
+    requests.incrementAndGet();SystemClock.sleep(delay);returned.countDown();return statistics;
+   };
+   android.view.ViewTreeObserver.OnDrawListener listener=()->{
+    if(reader.busy||reader.surface.frame==null||!id.equals(reader.surface.frame.id))return;
+    long elapsed=SystemClock.elapsedRealtime()-start.get();
+    draw.compareAndSet(0,elapsed);
+    if(!reader.surface.pages[1].counts.isEmpty())bubble.compareAndSet(0,elapsed);
+   };
+   ui(()->{
+    reader.source=(b,ch)->{
+     SystemClock.sleep(300);library.chapter(BOOK,ch,value);received.set(SystemClock.elapsedRealtime()-start.get());return value;
+    };
+    reader.directory=one;reader.chapters.clear();reader.layouts.clear();
+    reader.surface.getViewTreeObserver().addOnDrawListener(listener);
+    start.set(SystemClock.elapsedRealtime());reader.open(0,0);
+   });
+   until(()->draw.get()>0,"first chapter draw");
+   ReaderSurface.Frame page=reader.surface.frame;int pos=reader.anchor;String op=version();
+   if(!returned.await(8,TimeUnit.SECONDS))throw new AssertionError("missing stats request");
+   if(delay<5000)until(()->bubble.get()>0,"bubble draw");
+   else SystemClock.sleep(250);
+   ui(()->reader.surface.getViewTreeObserver().removeOnDrawListener(listener));
+   ok(requests.get()==1&&page==reader.surface.frame&&pos==reader.anchor&&op.equals(version())
+     &&(delay<5000?comments.counts.size()==80:comments.counts.isEmpty()),
+     "cold ms delay="+delay+" body="+received+" draw="+draw+" bubbles="+bubble+" unchanged frame & progress");
+  }
+ }
+ android.graphics.Bitmap renderPage(){
+  ReaderSurface surface=reader.surface;
+  android.graphics.Bitmap bitmap=android.graphics.Bitmap.createBitmap(surface.getWidth(),surface.getHeight(),android.graphics.Bitmap.Config.ARGB_8888);
+  ui(()->surface.paintPage(new android.graphics.Canvas(bitmap),surface.pages[1]));
+  return bitmap;
+ }
+ void overlayChecks(CountDownLatch gate)throws Exception{
+  ReaderSurface surface=reader.surface;
+  ReaderSurface.Frame original=surface.frame;
+  ReaderPaginator layout=original.layout;
+  ReaderPaginator.Fragment tail=layout.pages.get(0).fragments.get(0);
+  android.graphics.RectF slot=layout.commentBubble(tail);
+  int job=reader.layoutJob,anchor=reader.anchor;
+  String op=version();
+  ok(slot!=null&&comments.counts.isEmpty()&&surface.hitComment(slot.centerX(),slot.centerY())==-1,
+     "pending paragraph reserves space without a fake count or click target");
+  android.graphics.Bitmap before=renderPage();
+  JSONObject wrong=new JSONObject(body.toString()).put("item_version","obsolete");
+  JSONObject changed=new JSONObject(body.toString()).put("text","replaced");
+  ui(()->{
+   comments.deliver(body,new ParagraphSnapshot(wrong,statistics));
+   comments.deliver(body,new ParagraphSnapshot(changed,statistics));
+   comments.deliver(nextBody,new ParagraphSnapshot(nextBody,statistics));
+  });
+  ok(comments.current==null&&comments.counts.isEmpty(),"late wrong edition, different text and different chapter rejected");
+  ui(()->surface.dragging=true);
+  gate.countDown();
+  until(()->comments.counts.size()==80,"counts arrive mid-drag");
+  ok(surface.pages[1].counts.isEmpty()&&surface.pendingVisuals,"gesture keeps the page and touch map frozen");
+  ui(()->{surface.dragging=false;surface.flushVisuals();});
+  ok(surface.hitComment(slot.centerX(),slot.centerY())==0&&surface.pages[1].counts.get(0)==80L,
+     "settlement enables exact paragraph click together with painting");
+  android.graphics.Bitmap after=renderPage();
+  ArrayList<android.graphics.RectF> visible=new ArrayList<>();
+  for(ReaderPaginator.Fragment f:layout.pages.get(0).fragments){
+   android.graphics.RectF r=layout.commentBubble(f);
+   if(r!=null&&comments.counts.containsKey(f.paragraphStart)){
+    if(surface.hitComment(r.centerX(),r.centerY())!=f.paragraphStart)throw new AssertionError("mismatched bubble");
+    visible.add(r);
+   }
+  }
+  int changedPixels=0,outside=0,covered=0;
+  for(int y=(int)layout.top;y<layout.bottom;y++)for(int x=0;x<layout.width;x++){
+   if(before.getPixel(x,y)==after.getPixel(x,y))continue;
+   changedPixels++;
+   boolean inside=false;
+   for(android.graphics.RectF r:visible)if(r.contains(x,y))inside=true;
+   if(!inside)outside++;
+   if(before.getPixel(x,y)!=surface.pages[1].paper)covered++;
+  }
+  before.recycle();after.recycle();
+  ok(changedPixels>0&&outside==0&&covered==0,"only confirmed bubble pixels change, visible="+visible.size()
+     +" changed="+changedPixels+" outside="+outside+" covered="+covered);
+  ok(surface.frame==original&&reader.layoutJob==job&&reader.anchor==anchor&&op.equals(version()),
+     "no pagination, page replacement, anchor or sync operation on bubble delivery");
+ }
  void chapterBubbles()throws Exception{
   String key=ParagraphCommentApi.key("stats",BOOK,CHAPTER,"v1","","");
   AtomicInteger requests=new AtomicInteger(),ahead=new AtomicInteger();
-  CountDownLatch slow=new CountDownLatch(1);
+  CountDownLatch slow=new CountDownLatch(1),gate=new CountDownLatch(1);
   comments.api.remote=(method,request)->{
    if(!method.equals("comments/confirmed"))return remote(method,request);
    if(NEXT.equals(request.optString("chapter"))){ahead.incrementAndGet();return statistics;}
    int n=requests.incrementAndGet();
+   if(n==1)gate.await(9,TimeUnit.SECONDS);
    if(n==2)slow.await(9,TimeUnit.SECONDS);
    return statistics;
   };
@@ -47,7 +144,8 @@ public final class CommentPrefetchChecks extends Instrumentation {
   ok(requests.get()==0&&ahead.get()==0,"fresh zero skips network and first page does not prefetch");
   comments.api.cache.getWritableDatabase().execSQL("UPDATE cache SET updated=1 WHERE k LIKE 'stats-v2:%'");
   ui(()->{comments.session.clear();comments.snapshots.clear();reader.open(0,0);});ready();
-  ok(requests.get()==1&&comments.counts.size()==80,"expired cache waits for confirmed counts before opening");
+  overlayChecks(gate);
+  ok(requests.get()==1&&reader.surface.frame.layout.reserved,"expired cache opens with fixed slots");
   ReaderPaginator layout=reader.surface.frame.layout;
   ReaderSurface.Frame displayed=reader.surface.frame;
   int originalAnchor=reader.anchor;
@@ -106,8 +204,11 @@ public final class CommentPrefetchChecks extends Instrumentation {
   });
   long start=SystemClock.elapsedRealtime();ready();
   long elapsed=SystemClock.elapsedRealtime()-start;
-  ok(reader.index==0&&elapsed>=4900&&elapsed<8000&&comments.counts.isEmpty(),"backwards entry times out with no stale bubbles");
+  ok(reader.index==0&&elapsed<3000&&comments.counts.isEmpty()&&reader.surface.frame.layout.reserved,
+    "backwards entry displays text before timeout without stale bubbles");
   int anchor=reader.anchor;String op=version();ReaderSurface.Frame before=reader.surface.frame;
+  until(()->comments.attempt==null,"timeout after first draw");
+  ok(SystemClock.elapsedRealtime()-start>=4800&&comments.counts.isEmpty(),"five second deadline applies to counts alone");
   slow.countDown();comments.worker.submit(()->{}).get(5,TimeUnit.SECONDS);waitForIdleSync();
   ok(comments.counts.isEmpty()&&reader.surface.frame==before&&reader.anchor==anchor&&op.equals(version()),"late response cannot change current frame or progress");
   ui(()->{callActivityOnPause(reader);callActivityOnResume(reader);});ready();
@@ -115,6 +216,7 @@ public final class CommentPrefetchChecks extends Instrumentation {
   ui(()->reader.open(0,0));ready();
   ok(requests.get()==2&&comments.counts.isEmpty(),"session remembers deliberate no-bubble entry");
   ui(()->{comments.session.clear();reader.open(0,0);});ready();
+  until(()->comments.counts.size()==80,"real reentry confirmed");
   ok(requests.get()==3&&comments.counts.size()==80,"real reentry requests missing snapshot");
   ui(()->reader.open(0,0));ready();
   ok(requests.get()==3,"reopening within five minutes reuses confirmed counts");
@@ -132,6 +234,54 @@ public final class CommentPrefetchChecks extends Instrumentation {
       &&requests.get()==3,"evicted page restores confirmed bubbles locally without checking age or going online");
   local.trim(0);local.restore(changed,comments.api);
   ok(local.find(changed)==null,"disk recovery requires exact original text");
+ }
+ void slowPrefetch()throws Exception{
+  CountDownLatch heldStats=new CountDownLatch(1),started=new CountDownLatch(1);
+  AtomicInteger requests=new AtomicInteger();
+  comments.api.cache.getWritableDatabase().execSQL("DELETE FROM cache WHERE k LIKE 'stats-v2:%'");
+  comments.api.cache.put(ParagraphCommentApi.key("mapping",BOOK,NEXT,"","",""),nextBody);
+  comments.api.remote=(method,request)->{
+   if(!"comments/confirmed".equals(method)||!NEXT.equals(request.optString("chapter")))throw new IOException(method);
+   requests.incrementAndGet();started.countDown();heldStats.await(9,TimeUnit.SECONDS);
+   return new JSONObject().put("0",13);
+  };
+  ui(()->{
+   reader.settings.commentPrefetch=false;
+   comments.forget(NEXT);
+   comments.window.entered();
+   reader.chapters.put(1,nextBody);
+   ReaderSurface.Frame f=reader.surface.frame;
+   reader.commit(new ReaderSurface.Frame(CHAPTER,"一",0,2,f.layout,f.layout.pages.size()-1));
+  });
+  ok(started.await(3,TimeUnit.SECONDS),"slow prefetch started at the last page");
+  ui(()->reader.needChapter(1));ready();
+  ReaderSurface.Frame page=reader.surface.frame;
+  ok(page.id.equals(NEXT)&&page.layout.reserved&&comments.counts.isEmpty()&&heldStats.getCount()==1,
+     "turn joins pending prefetch without waiting for counts");
+  ui(()->reader.commit(reader.adjacent(1)));
+  ReaderSurface.Frame turned=reader.surface.frame;int anchor=reader.anchor;String op=version();
+  heldStats.countDown();
+  until(()->comments.current!=null,"joined prefetch after another page turn");
+  ok(requests.get()==1&&comments.counts.size()==1&&comments.counts.get(0)==13L
+     &&reader.surface.frame==turned&&reader.anchor==anchor&&op.equals(version()),"single request fills only the matched slot without undoing a page turn");
+  ui(()->reader.commit(reader.adjacent(-1)));
+  ok(reader.surface.frame.layout==page.layout&&reader.surface.pages[1].counts.size()==1,
+     "return to first page retains fixed layout and sparse counts");
+ }
+ void imageSlots()throws Exception{
+  ReaderSettings settings=new ReaderSettings(reader);
+  settings.comments=true;settings.legacyLineSpacing=false;settings.spacingPercent=0;
+  String text="一\n\n\ufffc\n\n末段";
+  ReaderPaginator layout=new ReaderPaginator(text,"章节",720,1280,1.5f,1.5f,settings,Collections.emptyMap(),null,null,true);
+  int slots=0;boolean image=false;
+  for(ReaderPaginator.Page page:layout.pages)for(ReaderPaginator.Fragment part:page.fragments){
+   android.graphics.RectF slot=layout.commentBubble(part);
+   if(slot==null)continue;
+   slots++;
+   if(part.image!=null)image=layout.imageRect(part).bottom<slot.top;
+   if(slot.bottom>layout.bottom+1||slot.right>layout.width)throw new AssertionError("slot outside content");
+  }
+  ok(slots==3&&image&&layout.text.equals(text),"tight spacing and image tails reserve space without changing offsets");
  }
  void pageAhead()throws Exception{
   ui(()->{reader.settings.commentPrefetch=true;reader.settings.save();});hold("0","c2");ui(()->comments.open(0));until(()->comments.displayed.size()==20&&count("0","c2")==1,"second page prefetch without scroll");
@@ -190,5 +340,5 @@ public final class CommentPrefetchChecks extends Instrumentation {
   }finally{live.set(false);if(NetworkWork.readingRequests.get()>0)NetworkWork.readingRequests.decrementAndGet();queue.shutdownNow();api.cache.close();store.close();}
  }
  void cleanup(){try{for(CountDownLatch latch:held.values())latch.countDown();if(reader!=null)ui(()->reader.finish());if(library!=null){SQLiteDatabase db=library.getWritableDatabase();db.beginTransaction();try{for(String table:new String[]{"books","progress","directories","chapters","bookmarks","library_updates","sync_state","sync_outbox","sync_deferred"})db.delete(table,(table.equals("books")?"id":"book")+"=?",new String[]{BOOK});db.setTransactionSuccessful();}finally{db.endTransaction();}library.close();}SyncEngine.activeBook="";}catch(Exception ignored){}}
- public void onStart(){SyncEngine engine=SyncEngine.get(getTargetContext());SyncEngine.Remote original=engine.remote;engine.remote=(path,body)->{if(path.endsWith("time"))return new JSONObject().put("server_time",System.currentTimeMillis());JSONArray ack=new JSONArray();for(int i=0;i<body.getJSONArray("operations").length();i++)ack.put(body.getJSONArray("operations").getJSONObject(i).getString("id"));return new JSONObject().put("ack",ack).put("changes",new JSONArray()).put("cursor",0).put("more",false);};Throwable failure=null;try{if(!Build.MODEL.contains("sdk"))throw new AssertionError("isolated emulator only");setup();chapterBubbles();int anchor=reader.anchor;String op=version();pageAhead();shortList();staleOffline();lateAndVersion();revalidate();nearby();ok(reader.anchor==anchor&&op.equals(version()),"all comment caching leaves chapter/character anchor and synchronized progress untouched");queueAndFailure();cacheLimit();}catch(Throwable e){failure=e;}finally{cleanup();engine.remote=original;}Bundle b=new Bundle();b.putString("stream",failure==null?"PASS "+checks+" comment prefetch checks":"FAIL "+android.util.Log.getStackTraceString(failure));finish(failure==null?0:1,b);}
+ public void onStart(){SyncEngine engine=SyncEngine.get(getTargetContext());SyncEngine.Remote original=engine.remote;engine.remote=(path,body)->{if(path.endsWith("time"))return new JSONObject().put("server_time",System.currentTimeMillis());JSONArray ack=new JSONArray();for(int i=0;i<body.getJSONArray("operations").length();i++)ack.put(body.getJSONArray("operations").getJSONObject(i).getString("id"));return new JSONObject().put("ack",ack).put("changes",new JSONArray()).put("cursor",0).put("more",false);};Throwable failure=null;try{if(!Build.MODEL.contains("sdk"))throw new AssertionError("isolated emulator only");setup();if(measure)coldTrials();else{chapterBubbles();int anchor=reader.anchor;String op=version();pageAhead();shortList();staleOffline();lateAndVersion();revalidate();nearby();ok(reader.anchor==anchor&&op.equals(version()),"all comment caching leaves chapter/character anchor and synchronized progress untouched");queueAndFailure();imageSlots();slowPrefetch();cacheLimit();}}catch(Throwable e){failure=e;}finally{cleanup();engine.remote=original;}Bundle b=new Bundle();b.putString("stream",failure==null?"PASS "+checks+" comment prefetch checks":"FAIL "+android.util.Log.getStackTraceString(failure));finish(failure==null?0:1,b);}
 }

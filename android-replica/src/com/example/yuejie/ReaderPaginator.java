@@ -23,6 +23,11 @@ final class ReaderPaginator {
  }
  interface Cancellation{boolean cancelled();}
  ReaderPaginator(String text,String title,int width,int height,float density,float scaled,ReaderSettings settings,Map<Integer,Long> counts,org.json.JSONArray imageValues,Cancellation cancellation){
+  this(text,title,width,height,density,scaled,settings,counts,imageValues,cancellation,false);
+ }
+ final boolean reserved;
+ ReaderPaginator(String text,String title,int width,int height,float density,float scaled,ReaderSettings settings,Map<Integer,Long> counts,org.json.JSONArray imageValues,Cancellation cancellation,boolean reserve){
+  reserved=reserve&&settings.comments;
   images=BodyImages.parse(text,imageValues);
   // A footnote is a single inline marker, not a full-width illustration.
   // Preserve UTF-16 offsets used by bookmarks, comments and progress sync.
@@ -33,15 +38,17 @@ final class ReaderPaginator {
   }
   if(annotated!=null)text=annotated.toString();
   this.text=text;this.title=title;this.width=width;this.height=height;this.density=density;comments=settings.comments;tightSpacing=!settings.legacyLineSpacing;paint.setAntiAlias(true);titlePaint.setAntiAlias(true);
-  commentParagraphs=BubbleSlots.reserve(comments,counts);
+  // Reserve only actual paragraph tails. Never insert characters into the original text.
+  Set<Integer> tails=reserved?new HashSet<>():null;
+  commentParagraphs=reserved?Collections.unmodifiableSet(tails):BubbleSlots.reserve(comments,counts);
   left=24*density;top=30*density;bottom=height-37*density;paragraphGap=tightSpacing?ReaderTextLayout.inkHeight(bodyPaint(settings,scaled))*settings.spacingPercent/200f:(20+Math.min(20,Math.max(0,ReaderSettings.normalizeSpacing(settings.lineSpacing)-220))*.3f)*density;bubbleWidth=(settings.font<=19?24:settings.font<=29?26:30)*density;
   paint.setTextSize(settings.font*scaled);settings.configureBodyPaint(paint);paint.setColor(settings.ink());paint.setLetterSpacing(0);lineSpace=tightSpacing?ReaderTextLayout.inkHeight(paint)*settings.spacingPercent/100f:Math.round(paint.getTextSize()*((ReaderSettings.normalizeSpacing(settings.lineSpacing)-140)/100.0));
   titlePaint.setTypeface(paint.getTypeface());titlePaint.setFakeBoldText(true);titlePaint.setColor(settings.ink());int increment=settings.font<20?4:settings.font<25?3:settings.font<30?2:1;titlePaint.setTextSize(ReaderTextLayout.headingSize(paint.getTextSize(),(settings.font+increment)*scaled,density));
-  int available=Math.max(1,Math.round(width-2*left));heading=new ReaderTextLayout(title,titlePaint,available,titlePaint.getTextSize()*.5f,true,0);titleHeight=heading.lines.isEmpty()?0:heading.lines.get(heading.lines.size()-1).bottom+(20+Math.min(20,Math.max(0,ReaderSettings.normalizeSpacing(settings.lineSpacing)-220))*.3f)*density;pages=Collections.unmodifiableList(paginate(available,cancellation));
+  int available=Math.max(1,Math.round(width-2*left));heading=new ReaderTextLayout(title,titlePaint,available,titlePaint.getTextSize()*.5f,true,0);titleHeight=heading.lines.isEmpty()?0:heading.lines.get(heading.lines.size()-1).bottom+(20+Math.min(20,Math.max(0,ReaderSettings.normalizeSpacing(settings.lineSpacing)-220))*.3f)*density;pages=Collections.unmodifiableList(paginate(available,cancellation,tails));
  }
  static TextPaint bodyPaint(ReaderSettings settings,float scaled){TextPaint p=new TextPaint();p.setTextSize(settings.font*scaled);settings.configureBodyPaint(p);return p;}
  ReaderTextLayout paragraph(String value,int width,float ignored){return new ReaderTextLayout(value,paint,width,lineSpace,false,0,tightSpacing,0);}
- private List<Page> paginate(int available,Cancellation cancellation){
+ private List<Page> paginate(int available,Cancellation cancellation,Set<Integer> tails){
   List<Page> result=new ArrayList<>();List<Fragment> fragments=new ArrayList<>();float y=top;int pageStart=0,pos=0;boolean first=true;
   // Split headings by complete line boxes, retaining their original typography.
   int headingLine=0;
@@ -57,6 +64,7 @@ final class ReaderPaginator {
   while(pos<text.length()){
    if(cancellation!=null&&cancellation.cancelled())throw new java.util.concurrent.CancellationException();
    int end=text.indexOf("\n\n",pos);if(end<0)end=text.length();int next=end;while(next<text.length()&&text.charAt(next)=='\n')next++;if(end==pos){pos=Math.max(pos+1,next);continue;}
+   if(reserved)tails.add(pos);
    int segment=pos;
    while(segment<end){
     if(text.charAt(segment)=='\ufffc'){

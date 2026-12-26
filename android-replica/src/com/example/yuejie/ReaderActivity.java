@@ -8,7 +8,7 @@ public final class ReaderActivity extends Activity implements ReaderSurface.Host
  interface DirectorySource{JSONArray fetch(String book,boolean force)throws Exception;}
  DirectorySource directorySource;boolean refreshingDirectory=false;
  final ExecutorService directoryWorker=Executors.newSingleThreadExecutor();Future<?> entryDirectoryTask;
- boolean deferredLayout;ParagraphSnapshot pendingBubbles;JSONObject pendingChapter;int pendingIndex,pendingAnchor;volatile int layoutJob;boolean pendingRemote;Runnable loadingNotice;
+ boolean deferredLayout,pendingReserve;ParagraphSnapshot pendingBubbles;JSONObject pendingChapter;int pendingIndex,pendingAnchor;volatile int layoutJob;boolean pendingRemote;Runnable loadingNotice;
  void cancelLoadingNotice(){if(loadingNotice!=null){handler.removeCallbacks(loadingNotice);loadingNotice=null;}}
  void chapterLoading(int token){cancelLoadingNotice();clearMessage();int delay=settings.loadingNoticeDelay();loadingNotice=()->{loadingNotice=null;if(!destroyed&&foreground&&busy&&token==loadToken)message("正在加载章节…",null);};if(surface.frame==null||delay==0)loadingNotice.run();else handler.postDelayed(loadingNotice,delay);}
  void mergePendingDirectory(){if(pendingEntryDirectory==null||directory==null)return;JSONArray data=pendingEntryDirectory;pendingEntryDirectory=null;if(data.length()<=directory.length())return;for(int i=0;i<directory.length();i++)if(data.optJSONObject(i)==null||!chapterId(i).equals(data.optJSONObject(i).optString("id")))return;directory=data;bookPages=null;pageIndexKey="";pageIndexToken++;}
@@ -222,24 +222,29 @@ public final class ReaderActivity extends Activity implements ReaderSurface.Host
     if(!busy&&index==target)comments.warmUpcoming();
    });
   }
-  comments.beforeEntry(data,value->{
-   if(!destroyed&&token==loadToken)layoutEntry(target,offset,data,remote,value);
+  comments.beforeEntry(data,(value,reserve)->{
+   if(!destroyed&&token==loadToken)layoutEntry(target,offset,data,remote,value,reserve);
   });
  }
  void layoutEntry(int target,int offset,JSONObject data,boolean remote,ParagraphSnapshot bubbles){
+  layoutEntry(target,offset,data,remote,bubbles,comments.reserved(data));
+ }
+ void layoutEntry(int target,int offset,JSONObject data,boolean remote,ParagraphSnapshot bubbles,boolean reserve){
+  pendingReserve=reserve;
   pendingBubbles=bubbles;pendingChapter=data;pendingIndex=target;pendingAnchor=offset;pendingRemote=remote;revision++;reflow();}
  void reflow(){neighborGeneration++;final JSONObject data=pendingChapter!=null?pendingChapter:chapter;if(data==null||width<1||height<1)return;busy=true;surface.cancelAnimation();final int rev=revision,token=loadToken,job=++layoutJob,chapterIndex=pendingChapter!=null?pendingIndex:index,w=width,h=height,requested=pendingChapter!=null?pendingAnchor:anchor;final boolean opening=pendingChapter!=null,remote=pendingRemote;final ReaderSettings snapshot=new ReaderSettings(this);
   final ParagraphSnapshot bubbles=opening?pendingBubbles:comments.current;
+  final boolean reserve=snapshot.comments&&(opening?pendingReserve:comments.reserved(data));
   final Map<Integer,Long> inlineCounts=snapshot.comments&&bubbles!=null&&bubbles.matches(data)?bubbles.counts:Collections.emptyMap();
   ReaderPaginator cached=layouts.get(chapterIndex);
   JSONObject prior=chapters.get(chapterIndex);
   boolean reuse=opening&&cached!=null&&prior!=null&&sameEdition(prior,data)
       &&cached.width==w&&cached.height==h&&cached.comments==snapshot.comments
-      &&cached.commentParagraphs.equals(inlineCounts.keySet());
-  typesetter.execute(()->{if(job!=layoutJob||destroyed)return;try{ReaderPaginator layout=reuse?cached:new ReaderPaginator(data.optString("text"),data.optString("title"),w,h,getResources().getDisplayMetrics().density,getResources().getDisplayMetrics().scaledDensity,snapshot,inlineCounts,data.optJSONArray("images"),()->job!=layoutJob);handler.post(()->{if(destroyed||rev!=revision||token!=loadToken||job!=layoutJob)return;
+      &&cached.reserved==reserve&&(reserve||cached.commentParagraphs.equals(inlineCounts.keySet()));
+  typesetter.execute(()->{if(job!=layoutJob||destroyed)return;try{ReaderPaginator layout=reuse?cached:new ReaderPaginator(data.optString("text"),data.optString("title"),w,h,getResources().getDisplayMetrics().density,getResources().getDisplayMetrics().scaledDensity,snapshot,inlineCounts,data.optJSONArray("images"),()->job!=layoutJob,reserve);handler.post(()->{if(destroyed||rev!=revision||token!=loadToken||job!=layoutJob)return;
    if(!foreground){deferredLayout=true;return;}deferredLayout=false;
    if(opening){index=chapterIndex;chapter=data;pendingChapter=null;if(remote){savedChapter=data.optString("id");savedOffset=requested;}}
-   if(opening){pendingBubbles=null;comments.enter(data,bubbles);}chapters.put(index,data);layouts.put(index,layout);int page=layout.locate(ChapterRevisions.displayOffset(data,requested));
+   if(opening){comments.enter(data,pendingBubbles,layout.reserved);pendingBubbles=null;pendingReserve=false;}chapters.put(index,data);layouts.put(index,layout);int page=layout.locate(ChapterRevisions.displayOffset(data,requested));
    // Keep the exact cross-device character anchor until a real page turn.
    boolean keepAnchor=remote||(data.optString("id").equals(savedChapter)&&requested==savedOffset);
    anchor=requested!=Integer.MAX_VALUE&&(keepAnchor||(requested>=0&&requested<=layout.text.length()))?requested:layout.anchorForPage(page);
@@ -299,7 +304,7 @@ public final class ReaderActivity extends Activity implements ReaderSurface.Host
      Map<Integer,Long> counts=prepared==null?Collections.emptyMap():prepared.counts;
      ReaderPaginator layout=new ReaderPaginator(value.optString("text"),value.optString("title"),w,h,
        getResources().getDisplayMetrics().density,getResources().getDisplayMetrics().scaledDensity,
-       snapshot,counts,value.optJSONArray("images"),()->generation!=neighborGeneration);
+       snapshot,counts,value.optJSONArray("images"),()->generation!=neighborGeneration,comments.reserved(value));
      handler.post(()->{
       fetching.remove(target);
       if(destroyed||busy||target==index||Math.abs(target-index)>1||target>=directory.length())return;
@@ -342,7 +347,7 @@ public final class ReaderActivity extends Activity implements ReaderSurface.Host
   if(changedChapter&&!comments.ready(body,frame.layout,selected)){
    open(frame.chapterIndex,frame.chapterIndex>index?0:Integer.MAX_VALUE);return;
   }
-  pendingChapter=null;loadToken++;layoutJob++;cancelLoadingNotice();index=frame.chapterIndex;chapter=chapters.get(index);anchor=frame.offset();if(changedChapter)comments.enter(chapter,selected);if(bookPages!=null&&frame.chapterIndex<bookPages.counts.length)bookPages.record(frame.id,frame.layout);displayFrame(frame,true);save();prepareNeighbors(changedChapter);}
+  pendingChapter=null;loadToken++;layoutJob++;cancelLoadingNotice();index=frame.chapterIndex;chapter=chapters.get(index);anchor=frame.offset();if(changedChapter)comments.enter(chapter,selected,frame.layout.reserved);if(bookPages!=null&&frame.chapterIndex<bookPages.counts.length)bookPages.record(frame.id,frame.layout);displayFrame(frame,true);save();prepareNeighbors(changedChapter);}
  public void needChapter(int dir){if(busy||directory==null)return;int target=index+dir;if(target>=directory.length()&&dir>0){checkForNewChapter();return;}if(target<0){message("已经是第一页",null);handler.postDelayed(()->clearMessage(),1600);return;}open(target,dir>0?0:Integer.MAX_VALUE);}
  void applyDirectory(JSONArray data){recent.clear();String current=chapter==null?"":chapter.optString("id");int found=-1;for(int i=0;i<data.length();i++)if(current.equals(data.optJSONObject(i).optString("id"))){found=i;break;}if(found<0)throw new IllegalStateException("新目录中未找到当前章节，请稍后重试");bookPages=null;pageIndexKey="";pageIndexToken++;directory=data;index=found;revision++;chapters.clear();layouts.clear();chapters.put(index,chapter);ReaderSurface.Frame f=surface.frame;if(f!=null){layouts.put(index,f.layout);surface.setFrame(new ReaderSurface.Frame(f.id,f.title,index,data.length(),f.layout,f.pageIndex));}startBookPages();save();prepareNeighbors();}
  void checkForNewChapter(){if(refreshingDirectory||chapter==null||surface.frame==null)return;refreshingDirectory=true;final int token=loadToken,page=surface.frame.pageIndex;final String current=chapter.optString("id");message("正在检查新章节…",null);NovelApi.async(()->directorySource.fetch(bookId,true),(data,error)->{refreshingDirectory=false;if(destroyed||token!=loadToken||chapter==null||!current.equals(chapter.optString("id"))||surface.frame==null||surface.frame.pageIndex!=page){if(!destroyed&&!busy&&notice!=null&&"正在检查新章节…".contentEquals(notice.getText()))clearMessage();return;}if(error!=null){message("检查新章节失败："+error,()->checkForNewChapter());return;}try{applyDirectory(data);}catch(Exception e){message(e.getMessage(),()->checkForNewChapter());return;}if(index+1<directory.length()){open(index+1,0);}else{message("已是最新章节，暂无更新",null);handler.postDelayed(()->{if(!destroyed&&token==loadToken&&retry==null)clearMessage();},2200);}});}

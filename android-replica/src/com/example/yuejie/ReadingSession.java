@@ -9,7 +9,9 @@ final class ReadingSession {
  static final class Decision {
   final String text,version;
   final ParagraphSnapshot bubbles; // null is an intentional no-bubble presentation
-  Decision(JSONObject body,ParagraphSnapshot value){
+  final boolean reserved;
+  Decision(JSONObject body,ParagraphSnapshot value,boolean reserved){
+   this.reserved=reserved;
    text=body.optString("text");version=body.optString("item_version");bubbles=value;
   }
   boolean matches(JSONObject body){
@@ -23,6 +25,7 @@ final class ReadingSession {
  private static final class Record {
   final String version,mapping;
   final long confirmed;
+  final boolean reserved;
   final int length,textHash;
   // Quick rejection only. Restoring counts always checks the full text in fromDisk().
   boolean matches(JSONObject body){
@@ -30,7 +33,7 @@ final class ReadingSession {
    return version.equals(body.optString("item_version"))&&text.length()==length&&text.hashCode()==textHash;
   }
   Record(Decision d){
-   version=d.version;length=d.text.length();textHash=d.text.hashCode();
+   reserved=d.reserved;version=d.version;length=d.text.length();textHash=d.text.hashCode();
    mapping=d.bubbles==null?"":d.bubbles.metadata.optString("item_version");
    confirmed=d.bubbles==null?0:d.bubbles.updated;
   }
@@ -42,7 +45,7 @@ final class ReadingSession {
   Decision d=shown.get(id);
   if(d!=null)return d.matches(body)?d:null;
   Record record=reclaimed.get(id);
-  return record!=null&&record.matches(body)?new Decision(body,null):null;
+  return record!=null&&record.matches(body)?new Decision(body,null,record.reserved):null;
  }
  synchronized boolean canRestore(JSONObject body){
   Record old=reclaimed.get(body.optString("id"));
@@ -59,13 +62,17 @@ final class ReadingSession {
   ParagraphSnapshot cached=ParagraphSnapshot.fromDisk(api,book,body);
   if(cached==null||cached.updated>old.confirmed||!old.mapping.equals(cached.metadata.optString("item_version")))return;
   synchronized(this){
-   if(reclaimed.get(id)==old)remember(body,cached);
+   if(reclaimed.get(id)==old)remember(body,cached,old.reserved);
   }
  }
  synchronized void remember(JSONObject body,ParagraphSnapshot value){
+  Decision previous=find(body);
+  remember(body,value,previous!=null&&previous.reserved);
+ }
+ synchronized void remember(JSONObject body,ParagraphSnapshot value,boolean reserved){
   String id=body.optString("id");
   forget(id);
-  shown.put(id,new Decision(body,value));
+  shown.put(id,new Decision(body,value,reserved));
   trim(CAPACITY);
  }
  synchronized void trim(int limit){

@@ -39,13 +39,20 @@ final class ParagraphComments {
  final BubbleWindow window=new BubbleWindow();
  Attempt attempt;
  ParagraphSnapshot current;
- interface Ready { void accept(ParagraphSnapshot result); }
+ interface Ready { void accept(ParagraphSnapshot result,boolean reserve); }
  final class Attempt {
   final String id;
   final JSONObject body;
   final long start=android.os.SystemClock.elapsedRealtime();
   volatile boolean done;
   Ready entry;
+  boolean fetching,reading;
+  // Local data can narrow the slots. Once a network request is needed, release the text immediately.
+  void releaseText(){
+   if(entry==null)return;
+   Ready callback=entry;entry=null;reading=true;
+   callback.accept(null,true);
+  }
   final Runnable timeout=()->finish(null);
   Attempt(JSONObject body,Ready entry){this.body=body;id=body.optString("id");this.entry=entry;}
   boolean live(){return !closed&&!done&&BubbleWindow.inTime(start,android.os.SystemClock.elapsedRealtime());}
@@ -62,6 +69,7 @@ final class ParagraphComments {
   }
   void fetch(){
    if(!live())return;
+   fetching=true;releaseText();
    worker.enqueue(CommentExecutor.BUBBLE,this::live,()->{
     try{
      JSONObject meta=api.metadata(a.bookId,id,this::live);
@@ -84,15 +92,47 @@ final class ParagraphComments {
    if(done||attempt!=this)return;
    if(!live())value=null;
    cancel();
-   if(value!=null&&value.fresh(body))snapshots.put(id,value);else value=null;
-   if(entry!=null)entry.accept(value);
+   if(value!=null&&!value.fresh(body))value=null;
+   if(reading){
+    if(value!=null)deliver(body,value);
+    if(!closed&&a.foreground)warmUpcoming();
+    return;
+   }
+   if(value!=null)snapshots.put(id,value);
+   if(entry!=null)entry.accept(value,false);
    else if(value!=null&&!id.equals(chapterId)){
     a.neighborCommentsChanged(id);
     nearby();
    }
   }
  }
- void forget(String id){session.forget(id);snapshots.remove(id);}
+ // UI thread only. A result may arrive before pagination completes, or after any number of page turns.
+ void deliver(JSONObject body,ParagraphSnapshot value){
+  if(closed||a.destroyed||!a.foreground||!a.settings.comments)return;
+  if(a.pendingChapter!=null){
+   if(a.pendingReserve&&ReaderActivity.sameEdition(body,a.pendingChapter)&&value.matches(a.pendingChapter))
+    a.pendingBubbles=value;
+   return;
+  }
+  if(mappingStale||a.chapter==null||!chapterId.equals(body.optString("id"))||!value.matches(a.chapter)
+      ||a.surface.frame==null||!a.surface.frame.id.equals(chapterId)||!a.surface.frame.layout.reserved)return;
+  ReadingSession.Decision shown=session.find(a.chapter);
+  if(shown==null||!shown.reserved||shown.bubbles!=null)return;
+  install(value);
+  snapshots.put(chapterId,value);
+  session.remember(a.chapter,value,true);
+  // Page views defer refresh while a gesture owns them. Drawing and hit testing share the same counts.
+  a.surface.refreshVisuals();
+  nearby();
+ }
+ boolean reserved(JSONObject body){
+  ReadingSession.Decision shown=session.find(body);
+  return shown!=null&&shown.reserved;
+ }
+ void forget(String id){
+  if(attempt!=null&&attempt.id.equals(id))attempt.cancel();
+  session.forget(id);snapshots.remove(id);
+ }
  void beforeEntry(JSONObject body,Ready entry){
   ReadingSession.Decision shown=a.settings.comments?session.find(body):null;
   if(shown!=null){
@@ -102,8 +142,8 @@ final class ParagraphComments {
      session.restore(body,api);
      ReadingSession.Decision restored=session.find(body);
      return restored==null?null:restored.bubbles;
-    },(value,error)->entry.accept(value));
-   }else entry.accept(shown.bubbles);
+    },(value,error)->entry.accept(value,shown.reserved));
+   }else entry.accept(shown.bubbles,shown.reserved);
    return;
   }
   String id=body.optString("id");
@@ -111,12 +151,13 @@ final class ParagraphComments {
    if(a.settings.comments&&attempt.id.equals(id)&&attempt.body.optString("text").equals(body.optString("text"))
         &&attempt.body.optString("item_version").equals(body.optString("item_version"))){
     attempt.entry=entry;
+    if(attempt.fetching)attempt.releaseText();
     return;
    }
    attempt.cancel();
   }
   ParagraphSnapshot saved=prepared(body);
-  if(!a.settings.comments||saved!=null){entry.accept(saved);return;}
+  if(!a.settings.comments||saved!=null){entry.accept(saved,false);return;}
   new Attempt(body,entry).start();
  }
  ParagraphSnapshot prepared(JSONObject body){
@@ -133,6 +174,10 @@ final class ParagraphComments {
  boolean ready(JSONObject body,ReaderPaginator layout,ParagraphSnapshot value){
   if(body==null)return false;
   if(!a.settings.comments)return true;
+  if(layout.reserved){
+   ReadingSession.Decision shown=session.find(body);
+   return shown!=null&&shown.reserved&&shown.bubbles==value&&(value==null||value.matches(body));
+  }
   if(value!=null)return value.matches(body)&&layout.commentParagraphs.equals(value.counts.keySet());
   ReadingSession.Decision shown=session.find(body);
   return shown!=null&&shown.bubbles==null&&layout.commentParagraphs.isEmpty();
@@ -149,17 +194,19 @@ final class ParagraphComments {
   if(next==null||!id.equals(next.optString("id"))||attempt!=null||!window.beginPrefetch(id,frame.pageIndex,frame.layout.pages.size()))return;
   if(session.find(next)==null&&prepared(next)==null)new Attempt(next,null).start();
  }
- void enter(JSONObject data,ParagraphSnapshot value){
-  if(attempt!=null)attempt.cancel();
+ void install(ParagraphSnapshot value){
+  current=value;metadata=null;stats=null;version="";counts.clear();
+  if(current!=null){metadataChanged(current.metadata);stats=current.stats;counts.putAll(current.counts);}
+ }
+ void enter(JSONObject data,ParagraphSnapshot value,boolean reserve){
+  if(attempt!=null&&!(reserve&&attempt.reading&&ReaderActivity.sameEdition(data,attempt.body)))attempt.cancel();
   window.entered();stopWarm();dismiss();
   chapterId=data.optString("id");mappingStale=false;
-  current=value!=null&&value.matches(data)?value:null;
+  install(a.settings.comments&&value!=null&&value.matches(data)?value:null);
   if(a.settings.comments){
-   session.remember(data,current);
+   session.remember(data,current,reserve);
    if(current!=null)snapshots.put(chapterId,current);else snapshots.remove(chapterId);
   }
-  metadata=null;stats=null;version="";counts.clear();
-  if(current!=null){metadataChanged(current.metadata);stats=current.stats;counts.putAll(current.counts);}
   Set<String> keep=new HashSet<>();keep.add(chapterId);
   if(a.directory!=null)for(int n:new int[]{a.index-1,a.index+1})if(n>=0&&n<a.directory.length())keep.add(a.chapterId(n));
   snapshots.keySet().retainAll(keep);
@@ -176,7 +223,7 @@ final class ParagraphComments {
  }
  void retry(){
   // A settings change can reuse an existing snapshot, but never starts a stats request.
-  if(a.chapter!=null&&!a.busy)enter(a.chapter,prepared(a.chapter));
+  if(a.chapter!=null&&!a.busy)enter(a.chapter,prepared(a.chapter),a.settings.comments&&reserved(a.chapter));
  }
  void open(int start){if(mappingStale)return;if(metadata==null||!a.settings.comments||a.surface.animating())return;JSONArray paras=metadata.optJSONArray("paragraph_meta");JSONObject chosen=null;for(int i=0;paras!=null&&i<paras.length();i++){JSONObject p=paras.optJSONObject(i);if(p.optInt("start",-1)==start){chosen=p;break;}}if(chosen==null)return;dismiss();a.hideOverlays();a.surface.cancelAnimation();paraId=chosen.optString("id");paraText=chosen.optString("text");cursor="";more=true;loading=false;seen.clear();imageUrls.clear();panelGeneration++;panelVersion=version;panelPages.clear();pageEpoch++;
   layer=new FrameLayout(a);View shade=new View(a);shade.setBackgroundColor(0x55000000);shade.setOnClickListener(v->dismiss());layer.addView(shade,new FrameLayout.LayoutParams(-1,-1));panel=new CommentSheet(a,()->dismiss());panel.setPadding(a.d(20),a.d(12),a.d(20),a.d(16));panel.setBackground(bg(a,a.settings.surface(),18));LinearLayout head=row(a);TextView title=text(a,"段评 · "+(stats==null?0:stats.optLong(paraId)),18,a.ink());head.addView(title,new LinearLayout.LayoutParams(0,a.d(44),1));head.addView(a.item("关闭",()->dismiss()));panel.addView(head);TextView quote=text(a,paraText,13,a.muted());quote.setMaxLines(3);quote.setEllipsize(android.text.TextUtils.TruncateAt.END);quote.setPadding(a.d(12),a.d(10),a.d(12),a.d(10));quote.setBackground(bg(a,a.settings.night?0xff343a31:0xffe8e7dc,8));quote.setContentDescription("所选段落："+paraText);panel.addView(quote,new LinearLayout.LayoutParams(-1,-2));status=text(a,"正在加载段评…",11,a.muted());status.setPadding(0,a.d(8),0,a.d(8));panel.addView(status);commentList=new ListView(a);commentList.setVerticalScrollBarEnabled(false);commentList.setDivider(new android.graphics.drawable.ColorDrawable(a.settings.night?0xff3b4037:0xffe1dfd3));commentList.setDividerHeight(a.d(1));adapter=new BaseAdapter(){public int getCount(){return displayed.size();}public Object getItem(int p){return displayed.get(p);}public long getItemId(int p){return p;}public View getView(int p,View convert,ViewGroup parent){return commentRow(displayed.get(p));}};commentList.setAdapter(adapter);commentList.getViewTreeObserver().addOnGlobalLayoutListener(this::fillVisible);((CommentSheet)panel).list=commentList;FrameLayout listArea=new FrameLayout(a);listArea.addView(commentList,new FrameLayout.LayoutParams(-1,-1));TextView empty=text(a,"正在加载段评…",14,a.muted());emptyState=empty;empty.setGravity(Gravity.CENTER);listArea.addView(empty,new FrameLayout.LayoutParams(-1,-1));commentList.setEmptyView(empty);panel.addView(listArea,new LinearLayout.LayoutParams(-1,0,1));footer=a.item("正在加载…",()->load());panel.addView(footer,new LinearLayout.LayoutParams(-1,a.d(48)));commentList.setOnScrollListener(new AbsListView.OnScrollListener(){public void onScrollStateChanged(AbsListView v,int state){}public void onScroll(AbsListView v,int first,int visible,int total){if(more&&!loading&&total>0&&first+visible>=total)load(false);}});layer.addView(panel,new FrameLayout.LayoutParams(-1,(int)(a.height*.75),Gravity.BOTTOM));a.root.addView(layer,new FrameLayout.LayoutParams(-1,-1));layer.bringToFront();load();
