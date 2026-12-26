@@ -32,12 +32,47 @@ public final class BackendRecoveryChecks {
   api.stats("123","777","v1");
   ok(failed.await(4,TimeUnit.SECONDS),"confirmation failed as simulated");
   ok(api.stats("123","777","v1").counts().optInt("1")==1,"keep first response during retry delay");
-  slowReferences();exactReferences();movedThreads();contentRecovery();firstRead();statsCache();partialStats();
+  progressiveReferences();slowReferences();exactReferences();movedThreads();contentRecovery();firstRead();statsCache();partialStats();
   ok(retried.await(35,TimeUnit.SECONDS),"background retry without reader traffic");
   JSONObject merged=settled(api,"123","777","v1").counts();
   ok(calls.get()==3&&merged.optInt("1")==1&&merged.optInt("2")==3,"retry merges original response once");
  }
  // One slow thread used to discard every good bubble with a 502 at 4.5 seconds.
+ void progressiveReferences()throws Exception{
+  BackendContext ctx=new BackendContext(Files.createTempDirectory("reading-dog-stream-"),Path.of("backend/assets"));
+  LocalLibrary db=new LocalLibrary();
+  ctx.getBackendPrefs("api_profiles",0).edit().putString("content",fakeProfile(new NovelApi(ctx,db),"1111").toString()).commit();
+  JSONObject mapping=ChapterContent.parse("777","test","<p idx='1'>甲</p><p idx='2'>乙</p><p idx='3'>丙</p>").put("item_version","v1");
+  CountDownLatch gate=new CountDownLatch(1);
+  AtomicInteger full=new AtomicInteger();
+  ParagraphCommentApi api=new ParagraphCommentApi(ctx,db,(url,h,request)->{
+   int id=request.getJSONObject("business_param").getInt("para_index");
+   boolean probe=request.getInt("count")==2;
+   if(!probe)full.incrementAndGet();
+   if(id==2&&!gate.await(4,TimeUnit.SECONDS))throw new AssertionError("no early result");
+   String text=id==1?"甲":id==2&&!probe?"乙":"旧文";
+   JSONObject common=new JSONObject().put("group_id","777").put("content",new JSONObject())
+       .put("user_info",new JSONObject().put("base_info",new JSONObject()));
+   JSONObject expand=new JSONObject().put("book_id","123").put("para_src_content",text)
+       .put("comment_pos",new JSONObject().put("start_para_index",id).put("end_para_index",id));
+   JSONObject item=new JSONObject().put("comment_id","a").put("common",common).put("expand",expand);
+   JSONObject data=new JSONObject().put("common_list_info",new JSONObject().put("total",9).put("has_more",true).put("cursor","next"))
+       .put("data_list",new JSONArray().put(new JSONObject().put("comment",item)));
+   return new JSONObject().put("code",0).put("data",data).toString();
+  });
+  api.cache.put(ParagraphCommentApi.key("mapping","123","777","","",""),mapping);
+  api.cache.put(ParagraphCommentApi.key("stats","123","777","v1","",""),new JSONObject().put("1",9).put("2",9).put("3",9));
+  List<ParagraphCommentApi.Stats> batches=new ArrayList<>();
+  api.stream("123","777","v1",0,2800,batch->{batches.add(batch);gate.countDown();});
+  ok(batches.size()==2&&batches.get(0).status().equals("PARTIAL")&&batches.get(0).counts().similar(new JSONObject().put("1",9)),
+      "independent native quote reaches the client before slow verification");
+  ok(!batches.get(1).verifying()&&batches.get(1).status().equals("HIT")&&batches.get(1).counts().similar(new JSONObject().put("1",9).put("2",9)),
+      "full fallback accepts newly proven thread and rejects obsolete quote");
+  ok(full.get()==2&&api.cache.get(ParagraphCommentApi.key("page","123","777","v1","1",""))==null,
+      "probe is not the normal first page");
+  api.comments("123","777","v1","1","","甲");
+  ok(full.get()==3,"click fetches a real first page");
+ }
  void slowReferences()throws Exception{
   BackendContext ctx=new BackendContext(Files.createTempDirectory("reading-dog-slow-"),Path.of("backend/assets"));
   LocalLibrary db=new LocalLibrary();
@@ -77,6 +112,10 @@ public final class BackendRecoveryChecks {
    ok(ms<2050&&ready.status().equals("PARTIAL"),"remaining client budget and partial status, ms="+ms);
    ok(ready.response(true).optBoolean("partial")&&!ready.response(true).getBoolean("verifying"),
       "v0.55 accepts individually verified results, completeness stays explicit");
+   List<ParagraphCommentApi.Stats> batches=new ArrayList<>();
+   api.stream("123","777","v1",3,420,batches::add);
+   ok(batches.size()==1&&batches.get(0).status().equals("PARTIAL")&&batches.get(0).counts().similar(ready.counts()),
+      "stream timeout keeps only the verified native route and never signals completion");
    JSONObject stats=new JSONObject().put("1",9).put("2",9).put("3",9).put("4",1);
    api.cache.put(ParagraphCommentApi.key("reference","123","777","v1","4",""),
        new JSONObject().put("count",1).put("dest","2").put("visible",1));
@@ -87,6 +126,10 @@ public final class BackendRecoveryChecks {
    ok(moved.counts().similar(ready.counts()),"moved route waits for possible native thread");
    ok(api.comments("123","777","v1","1","","正确").getJSONArray("items").length()==1,"verified result opens exact thread");
   }finally{release.countDown();}
+  List<ParagraphCommentApi.Stats> completed=new ArrayList<>();
+  api.stream("123","777","v1",0,1800,completed::add);
+  ok(!completed.isEmpty()&&!"PARTIAL".equals(completed.get(completed.size()-1).status())
+     &&completed.get(completed.size()-1).counts().length()==2,"stream complete excludes obsolete text");
   var full=api.confirmed("123","777","v1");
   ok(!full.verifying()&&full.counts().similar(new JSONObject().put("1",1).put("2",1))&&calls.get()==3,
      "later request sees completed verification without repeating slow work or adding obsolete text");

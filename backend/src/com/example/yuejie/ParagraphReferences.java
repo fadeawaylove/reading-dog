@@ -9,7 +9,7 @@ import static com.example.yuejie.ParagraphCommentApi.*;
 final class ParagraphReferences {
  private final ParagraphCommentApi api;
  private final Set<String> pending=ConcurrentHashMap.newKeySet();
- private static final ThreadPoolExecutor workers=new ThreadPoolExecutor(8,8,15,TimeUnit.SECONDS,
+ private static final ThreadPoolExecutor workers=new ThreadPoolExecutor(12,12,15,TimeUnit.SECONDS,
      new ArrayBlockingQueue<>(96),task->{
        Thread t=new Thread(task,"paragraph-reference");
        t.setDaemon(true);
@@ -47,9 +47,25 @@ final class ParagraphReferences {
 
  // Start exact-quote checks as soon as the verified body and first sample are both ready.
  void prime(String book,String chapter,String version,JSONObject mapping,Stats input){
-  for(String id:input.counts().keySet()){
+  // Until the client supplies its reading offset, leave capacity for a mid-chapter resume.
+  scheduleInOrder(book,chapter,version,mapping,input,0,8);
+ }
+ void prioritize(String book,String chapter,String version,JSONObject mapping,Stats input,int offset){
+  scheduleInOrder(book,chapter,version,mapping,input,offset,Integer.MAX_VALUE);
+ }
+ private void scheduleInOrder(String book,String chapter,String version,JSONObject mapping,Stats input,int offset,int limit){
+  JSONArray paragraphs=mapping.optJSONArray("paragraph_meta");
+  if(paragraphs==null)return;
+  int focus=0;
+  while(focus+1<paragraphs.length()&&paragraphs.getJSONObject(focus).optInt("end")<=offset)focus++;
+  // Start next to the requested character, then expand towards both ends.
+  for(int step=0;step<2*paragraphs.length()&&limit>0;step++){
+   int at=focus+(step%2==0?step/2:-(step+1)/2);
+   if(at<0||at>=paragraphs.length())continue;
+   String id=paragraphs.getJSONObject(at).optString("id");
    long count=input.counts().optLong(id);
    if(count<=0||!id.matches("[0-9]{1,9}"))continue;
+   limit--;
    String k=key("reference",book,chapter,version,id,"");
    CommentStore.Entry prior=api.cache.get(k,STATS_TTL);
    if(prior==null||prior.stale||prior.value.optLong("count")!=count)
@@ -166,7 +182,17 @@ final class ParagraphReferences {
   try{
    workers.execute(()->{
     try{
-     JSONObject page=api.readPage(book,chapter,version,id,"",mapping.getJSONArray("paragraph_meta"));
+     JSONArray paragraphs=mapping.getJSONArray("paragraph_meta");
+     // A short page can prove a native match. Never cache it as the normal 20-item page.
+     JSONObject page=api.readPage(book,chapter,version,id,"",paragraphs,null,2);
+     if(page.optBoolean("more")){
+      if(page.getJSONArray("items").length()>0&&page.optLong("total")==count
+          &&id.equals(target(paragraphs,id,page.optString("quote")))){
+       api.cache.put(k,new JSONObject().put("count",count).put("dest",id).put("visible",count));
+       return;
+      }
+      page=api.readPage(book,chapter,version,id,"",paragraphs);
+     }
      int shown=page.getJSONArray("items").length();
      if(shown==0&&!page.optBoolean("rejected")){
       // An empty page contradicts a positive count. Recheck once before cooling down.

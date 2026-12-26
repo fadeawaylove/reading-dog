@@ -222,7 +222,7 @@ public final class ReaderActivity extends Activity implements ReaderSurface.Host
     if(!busy&&index==target)comments.warmUpcoming();
    });
   }
-  comments.beforeEntry(data,(value,reserve)->{
+  comments.beforeEntry(data,ChapterRevisions.displayOffset(data,offset),(value,reserve)->{
    if(!destroyed&&token==loadToken)layoutEntry(target,offset,data,remote,value,reserve);
   });
  }

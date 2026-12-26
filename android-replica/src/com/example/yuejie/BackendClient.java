@@ -32,5 +32,34 @@ final class BackendClient {
       JSONObject result=new JSONObject(new String(bytes,"UTF-8"));if(status!=200)throw new IOException(result.optString("error","服务暂不可用，请重试"));return result;
     }finally{con.disconnect();}
   }
+  static void bubbles(Context c,JSONObject body,java.util.function.BooleanSupplier active,
+      java.util.function.Consumer<JSONObject> receive)throws Exception{
+    HttpURLConnection con=open(c,ORIGIN+"/api/v1/comments/confirmed");
+    int budget=body.getInt("budget_ms");
+    con.setConnectTimeout(budget);con.setReadTimeout(budget);
+    try{
+      con.setRequestMethod("POST");con.setDoOutput(true);
+      con.setRequestProperty("Content-Type","application/json; charset=utf-8");
+      con.setRequestProperty("Accept-Encoding","identity");
+      try(OutputStream out=con.getOutputStream()){out.write(ProtocolCrypto.utf(body.toString()));}
+      if(con.getResponseCode()!=200)throw new IOException("段评暂不可用");
+      try(BufferedReader in=new BufferedReader(new InputStreamReader(con.getInputStream(),"UTF-8"))){
+        int remaining=2*1024*1024;
+        String line;
+        while(active.getAsBoolean()&&(line=in.readLine())!=null){
+          remaining-=line.length();
+          if(remaining<0)throw new IOException("段评数据过大");
+          JSONObject record=new JSONObject(line);
+          if(!body.getString("chapter").equals(record.getString("chapter"))
+              ||!body.getString("version").equals(record.getString("version"))
+              ||record.optBoolean("verifying",true)||record.optJSONObject("counts")==null)
+            throw new IOException("段评版本或状态无效");
+          if(!active.getAsBoolean())return;
+          receive.accept(record);
+          if(!record.optBoolean("partial"))return;
+        }
+      }
+    }finally{con.disconnect();}
+  }
   static JSONObject get(Context c,String path)throws Exception{return request(c,path,null);}
 }

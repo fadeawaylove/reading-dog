@@ -162,6 +162,45 @@ final class ParagraphCommentApi {
  private final Object changes=new Object();
  private long sequence;
  void signalStats(){synchronized(changes){sequence++;changes.notifyAll();}}
+ interface Output {void send(Stats result)throws IOException;}
+ // Stream only native, independently verified routes until the whole resolution is stable.
+ // The UI never needs to retract a moved route when a native thread wins.
+ void stream(String book,String chapter,String version,int offset,int budget,Output output)throws Exception{
+  long deadline=System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(Math.max(0,Math.min(4750,budget)));
+  JSONObject mapping=metadata(book,chapter);
+  if(!version.equals(mapping.optString("item_version")))throw new IOException("正文版本已更新");
+  int sent=0;
+  while(System.nanoTime()<deadline){
+   long observed;
+   synchronized(changes){observed=sequence;}
+   Stats input=stats(book,chapter,version);
+   references.prioritize(book,chapter,version,mapping,input,offset);
+   if(!input.verifying()){
+    Stats result=references.resolve(book,chapter,version,mapping,input,true);
+    if(!result.verifying()){
+     CommentStore.Entry versions=cache.get(key("versions",book,"","","",""));
+     if(versions!=null&&!version.equals(versions.value.optString(chapter)))throw new IOException("正文版本已更新");
+     boolean partial="PARTIAL".equals(result.status());
+     if(!partial||result.counts().length()>sent){
+      output.send(result);
+      if(!partial)return;
+      sent=result.counts().length();
+     }
+    }
+   }
+   // Batch worker notifications to keep rendering and thread resolution bounded.
+   long next=Math.min(deadline,System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(input.verifying()?350:160));
+   synchronized(changes){
+    long left;
+    while((left=next-System.nanoTime())>0){
+     if(sequence!=observed&&(input.verifying()?!verifying.containsKey(key("stats",book,chapter,version,"","")):
+         !references.checking(book,chapter,version)))break;
+     observed=sequence;
+     TimeUnit.NANOSECONDS.timedWait(changes,left);
+    }
+   }
+  }
+ }
  Stats confirmed(String book,String chapter,String version)throws Exception{
   // The phone's five seconds also cover metadata and transport. Leave room for both.
   long start=System.nanoTime();
@@ -378,7 +417,10 @@ final class ParagraphCommentApi {
   return readPage(book,chapter,version,para,cursor,paragraphs,null);
  }
  JSONObject readPage(String book,String chapter,String version,String para,String cursor,JSONArray paragraphs,MovedParagraphs.Link moved)throws Exception{
-  int pid=Integer.parseInt(para);JSONObject business=new JSONObject().put("book_id",book).put("item_version",version).put("para_index",pid);JSONObject body=new JSONObject().put("business_param",business).put("chapter_id",chapter).put("comment_source",2).put("comment_type",1).put("count",20).put("group_type",15).put("sort",0);if(!cursor.isEmpty())body.put("cursor",cursor);
+  return readPage(book,chapter,version,para,cursor,paragraphs,moved,20);
+ }
+ JSONObject readPage(String book,String chapter,String version,String para,String cursor,JSONArray paragraphs,MovedParagraphs.Link moved,int limit)throws Exception{
+  int pid=Integer.parseInt(para);JSONObject business=new JSONObject().put("book_id",book).put("item_version",version).put("para_index",pid);JSONObject body=new JSONObject().put("business_param",business).put("chapter_id",chapter).put("comment_source",2).put("comment_type",1).put("count",limit).put("group_type",15).put("sort",0);if(!cursor.isEmpty())body.put("cursor",cursor);
   JSONObject raw=request("/novel/commentapi/comment/list/"+chapter+"/v1",body),info=raw.getJSONObject("common_list_info");JSONArray data=raw.optJSONArray("data_list"),items=new JSONArray();
   JSONObject extra=raw.optJSONObject("extra");
   String summary=extra==null?"":withoutTerminators(extra.optString("para_content"));

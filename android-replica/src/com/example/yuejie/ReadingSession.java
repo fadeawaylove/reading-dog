@@ -79,7 +79,8 @@ final class ReadingSession {
   while(shown.size()>limit){
    String id=shown.keySet().iterator().next();
    Decision old=shown.remove(id);
-   reclaimed.put(id,new Record(old));
+   // Partial results have no disk entry. Let a future entry resume verification.
+   if(old.bubbles==null||!old.bubbles.partial)reclaimed.put(id,new Record(old));
   }
  }
  synchronized void forget(String id){shown.remove(id);reclaimed.remove(id);}

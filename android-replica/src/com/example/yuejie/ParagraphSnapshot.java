@@ -5,12 +5,17 @@ import java.util.*;
 
 /** A matched body, paragraph identity and counts travel together, including offline. */
 final class ParagraphSnapshot {
+ final boolean partial;
  final long updated;
  final JSONObject metadata,stats;final Map<Integer,Long> counts;
  ParagraphSnapshot(JSONObject metadata,JSONObject stats){
   this(metadata,stats,System.currentTimeMillis());
  }
  ParagraphSnapshot(JSONObject metadata,JSONObject stats,long updated){
+  this(metadata,stats,updated,false);
+ }
+ ParagraphSnapshot(JSONObject metadata,JSONObject stats,long updated,boolean partial){
+  this.partial=partial;
   this.updated=updated;
   this.metadata=metadata;this.stats=stats;Map<Integer,Long> out=new HashMap<>();
   JSONArray paragraphs=metadata.optJSONArray("paragraph_meta");

@@ -4,6 +4,8 @@ import android.graphics.Color;import android.view.*;import android.widget.*;impo
 final class ParagraphComments {
  final ReaderActivity a;ParagraphCommentApi api;final CommentExecutor worker=new CommentExecutor();CommentPages pages;
  String chapterId="",version="",paraId="",paraText="",cursor="";JSONObject metadata,stats;final Map<Integer,Long> counts=new HashMap<>();final Map<String,ParagraphSnapshot> snapshots=new ConcurrentHashMap<>();volatile int panelGeneration;volatile boolean closed;boolean loading,more,cacheOnly;FrameLayout layer,imageLayer;LinearLayout panel,rows;ListView commentList;BaseAdapter adapter;final List<JSONObject> displayed=new ArrayList<>();TextView status,footer,emptyState;final Set<String> seen=new HashSet<>();final List<String> imageUrls=new ArrayList<>();
+ // A user opening an early bubble must not queue behind the remaining counts.
+ final ExecutorService streams=Executors.newFixedThreadPool(2);
  final ReadingSession session;
  ParagraphComments(ReaderActivity a){this.a=a;
   Object retained=a.getLastNonConfigurationInstance();
@@ -43,6 +45,8 @@ final class ParagraphComments {
  final class Attempt {
   final String id;
   final JSONObject body;
+  int offset;
+  ParagraphSnapshot latest;
   final long start=android.os.SystemClock.elapsedRealtime();
   volatile boolean done;
   Ready entry;
@@ -51,7 +55,7 @@ final class ParagraphComments {
   void releaseText(){
    if(entry==null)return;
    Ready callback=entry;entry=null;reading=true;
-   callback.accept(null,true);
+   callback.accept(latest,true);
   }
   final Runnable timeout=()->finish(null);
   Attempt(JSONObject body,Ready entry){this.body=body;id=body.optString("id");this.entry=entry;}
@@ -70,7 +74,8 @@ final class ParagraphComments {
   void fetch(){
    if(!live())return;
    fetching=true;releaseText();
-   worker.enqueue(CommentExecutor.BUBBLE,this::live,()->{
+   streams.execute(()->{
+    if(!live())return;
     try{
      JSONObject meta=api.metadata(a.bookId,id,this::live);
      if(!live())return;
@@ -78,12 +83,17 @@ final class ParagraphComments {
          !body.optString("item_version").isEmpty()&&!body.optString("item_version").equals(meta.optString("item_version"))){
       a.handler.post(timeout);return;
      }
-     ParagraphCommentApi.Stats result=api.readStats(a.bookId,id,meta.getString("item_version"),this::live);
-     if(!live())return;
-     // A provisional response can never replace a confirmed snapshot.
-     if(result.verifying){a.handler.post(timeout);return;}
-     ParagraphSnapshot value=new ParagraphSnapshot(meta,result.counts);
-     a.handler.post(()->finish(value));
+     int budget=(int)(BubbleWindow.TIMEOUT-(android.os.SystemClock.elapsedRealtime()-start));
+     if(budget<=0)return;
+     api.streamStats(a.bookId,meta,offset,budget,this::live,value->a.handler.post(()->{
+      if(!live()||attempt!=this||!value.matches(body))return;
+      if(latest!=null&&!value.counts.keySet().containsAll(latest.counts.keySet()))return;
+      latest=value;
+      if(!value.partial)finish(value);
+      else if(reading)deliver(body,value);
+     }));
+     // A truncated stream may leave a visible subset, never a complete disk entry.
+     a.handler.post(timeout);
     }catch(Exception e){a.handler.post(timeout);}
    });
   }
@@ -99,7 +109,11 @@ final class ParagraphComments {
     return;
    }
    if(value!=null)snapshots.put(id,value);
-   if(entry!=null)entry.accept(value,false);
+   if(entry!=null){
+    // Retain the verified subset and its reserved layout on an offline revisit.
+    if(value==null&&latest!=null&&latest.partial)entry.accept(latest,true);
+    else entry.accept(value,latest!=null&&latest.partial);
+   }
    else if(value!=null&&!id.equals(chapterId)){
     a.neighborCommentsChanged(id);
     nearby();
@@ -117,7 +131,7 @@ final class ParagraphComments {
   if(mappingStale||a.chapter==null||!chapterId.equals(body.optString("id"))||!value.matches(a.chapter)
       ||a.surface.frame==null||!a.surface.frame.id.equals(chapterId)||!a.surface.frame.layout.reserved)return;
   ReadingSession.Decision shown=session.find(a.chapter);
-  if(shown==null||!shown.reserved||shown.bubbles!=null)return;
+  if(shown==null||!shown.reserved||shown.bubbles!=null&&!shown.bubbles.partial)return;
   install(value);
   snapshots.put(chapterId,value);
   session.remember(a.chapter,value,true);
@@ -133,8 +147,12 @@ final class ParagraphComments {
   if(attempt!=null&&attempt.id.equals(id))attempt.cancel();
   session.forget(id);snapshots.remove(id);
  }
- void beforeEntry(JSONObject body,Ready entry){
+ void beforeEntry(JSONObject body,int offset,Ready entry){
   ReadingSession.Decision shown=a.settings.comments?session.find(body):null;
+  if(shown!=null&&shown.bubbles!=null&&shown.bubbles.partial){
+   if(attempt!=null)attempt.cancel();
+   Attempt retry=new Attempt(body,entry);retry.offset=offset;retry.latest=shown.bubbles;retry.start();return;
+  }
   if(shown!=null){
    if(attempt!=null)attempt.cancel();
    if(session.canRestore(body)){
@@ -158,7 +176,7 @@ final class ParagraphComments {
   }
   ParagraphSnapshot saved=prepared(body);
   if(!a.settings.comments||saved!=null){entry.accept(saved,false);return;}
-  new Attempt(body,entry).start();
+  Attempt opening=new Attempt(body,entry);opening.offset=offset;opening.start();
  }
  ParagraphSnapshot prepared(JSONObject body){
   if(body==null||!a.settings.comments)return null;
@@ -174,6 +192,7 @@ final class ParagraphComments {
  boolean ready(JSONObject body,ReaderPaginator layout,ParagraphSnapshot value){
   if(body==null)return false;
   if(!a.settings.comments)return true;
+  if(value!=null&&value.partial)return false;
   if(layout.reserved){
    ReadingSession.Decision shown=session.find(body);
    return shown!=null&&shown.reserved&&shown.bubbles==value&&(value==null||value.matches(body));
@@ -277,5 +296,5 @@ final class ParagraphComments {
  boolean back(){if(imageLayer!=null){closeImage();return true;}if(layer!=null){dismiss();return true;}return false;}
  void dismiss(){panelGeneration++;nearbyGeneration++;nearbyWindow="";pageEpoch++;loading=false;panelPages.clear();cache().prune();closeImage();if(layer!=null)a.root.removeView(layer);layer=null;panel=null;rows=null;footer=null;status=null;emptyState=null;commentList=null;adapter=null;displayed.clear();}
  void pause(){stopWarm();if(attempt!=null)attempt.finish(null);dismiss();worker.getQueue().clear();}
- void close(){closed=true;pause();worker.shutdownNow();unregisterNetwork();}
+ void close(){closed=true;pause();worker.shutdownNow();streams.shutdownNow();unregisterNetwork();}
 }

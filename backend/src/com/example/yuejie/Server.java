@@ -140,6 +140,23 @@ public final class Server {
       }
       if(path.equals("/api/v1/comments/metadata")){json(x,200,comments.entryMetadata(body.getString("book"),body.getString("chapter")));return;}
       if(path.equals("/api/v1/comments/confirmed")){
+        if(body.optBoolean("stream")){
+          String book=body.getString("book"),chapter=body.getString("chapter"),version=body.getString("version");
+          x.getResponseHeaders().set("Content-Type","application/x-ndjson; charset=utf-8");
+          x.getResponseHeaders().set("Cache-Control","no-store");
+          x.sendResponseHeaders(200,0);
+          try(OutputStream out=x.getResponseBody()){
+            comments.stream(book,chapter,version,body.optInt("offset"),body.optInt("budget_ms",4750),stats->{
+              JSONObject record=stats.response(true).put("version",version).put("chapter",chapter);
+              out.write((record.toString()+"\n").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+              out.flush();
+            });
+          }catch(Exception stopped){
+            if(stopped instanceof InterruptedException)Thread.currentThread().interrupt();
+            // EOF without a final record is an incomplete result, never an empty chapter.
+          }
+          return;
+        }
         var stats=comments.confirmed(body.getString("book"),body.getString("chapter"),body.getString("version"));
         x.getResponseHeaders().set("X-Stats-Cache",stats.status());
         json(x,200,stats.response(true));return;
