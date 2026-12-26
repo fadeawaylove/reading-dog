@@ -9,7 +9,7 @@ import static com.example.yuejie.ParagraphCommentApi.*;
 final class ParagraphReferences {
  private final ParagraphCommentApi api;
  private final Set<String> pending=ConcurrentHashMap.newKeySet();
- private static final ThreadPoolExecutor workers=new ThreadPoolExecutor(4,4,15,TimeUnit.SECONDS,
+ private static final ThreadPoolExecutor workers=new ThreadPoolExecutor(8,8,15,TimeUnit.SECONDS,
      new ArrayBlockingQueue<>(96),task->{
        Thread t=new Thread(task,"paragraph-reference");
        t.setDaemon(true);
@@ -51,7 +51,9 @@ final class ParagraphReferences {
    long count=input.counts().optLong(id);
    if(count<=0||!id.matches("[0-9]{1,9}"))continue;
    String k=key("reference",book,chapter,version,id,"");
-   if(api.cache.get(k,STATS_TTL)==null)schedule(k,book,chapter,version,id,count,mapping,false);
+   CommentStore.Entry prior=api.cache.get(k,STATS_TTL);
+   if(prior==null||prior.stale||prior.value.optLong("count")!=count)
+    schedule(k,book,chapter,version,id,count,mapping,prior!=null&&prior.value.optBoolean("retry")&&prior.value.optLong("count")==count);
   }
  }
  boolean checking(String book,String chapter,String version){
@@ -60,6 +62,9 @@ final class ParagraphReferences {
   return false;
  }
  Stats resolve(String book,String chapter,String version,JSONObject mapping,Stats input){
+  return resolve(book,chapter,version,mapping,input,false);
+ }
+ Stats resolve(String book,String chapter,String version,JSONObject mapping,Stats input,boolean allowPartial){
   JSONObject counts=new JSONObject();
   boolean checking=input.verifying();
   Map<String,String> sources=new HashMap<>();
@@ -101,6 +106,16 @@ final class ParagraphReferences {
    if(shown==0||!sameParagraph(entry.value.optString("quote"),link.text()))continue;
    counts.put(dest,shown);
    api.cache.put(key("thread",book,chapter,version,dest,""),new JSONObject().put("moved",link.key()));
+  }
+  // An outstanding native thread may supersede a moved route. Use only native
+  // counts from this exact resolution pass, after both statistics and quotes passed.
+  if(allowPartial&&checking&&!input.verifying()){
+   JSONObject ready=new JSONObject();
+   for(var route:sources.entrySet()){
+    String id=route.getKey();
+    if(id.equals(route.getValue())&&counts.optLong(id)>0)ready.put(id,counts.getLong(id));
+   }
+   if(!ready.isEmpty())return new Stats(ready,"PARTIAL");
   }
   return new Stats(counts,input.status(),checking);
  }

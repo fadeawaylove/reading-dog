@@ -36,10 +36,7 @@ final class ParagraphCommentApi {
   try{return task.get(500,TimeUnit.MILLISECONDS);}
   catch(TimeoutException|ExecutionException unavailable){task.cancel(true);return "";}
  }
- JSONObject entry(NovelApi reader,String book,String chapter)throws Exception{
-  NovelApi.id(book);NovelApi.id(chapter);
-  String version=entryVersion(book,chapter,false);
-  if(version.isEmpty())return reader.chapter(book,chapter);
+ private CompletableFuture<Stats> startStats(String book,String chapter,String version){
   CompletableFuture<Stats> sample=new CompletableFuture<>();
   try{
    entryWork.execute(()->{
@@ -47,6 +44,13 @@ final class ParagraphCommentApi {
     catch(Exception unavailable){sample.completeExceptionally(unavailable);}
    });
   }catch(RejectedExecutionException busy){sample.cancel(false);}
+  return sample;
+ }
+ JSONObject entry(NovelApi reader,String book,String chapter)throws Exception{
+  NovelApi.id(book);NovelApi.id(chapter);
+  String version=entryVersion(book,chapter,false);
+  if(version.isEmpty())return reader.chapter(book,chapter);
+  CompletableFuture<Stats> sample=startStats(book,chapter,version);
   String k=key("mapping",book,chapter,"","","");
   CommentStore.Entry old=cache.get(k);
   JSONObject prior=library.chapter(book,chapter);
@@ -82,7 +86,19 @@ final class ParagraphCommentApi {
   return fresh;
  }
  JSONObject metadata(String book,String chapter)throws Exception{return metadata(book,chapter,()->true);}
- synchronized JSONObject metadata(String book,String chapter,java.util.function.BooleanSupplier active)throws Exception{
+ // v0.55 may have the text locally, then ask for its mapping before requesting counts.
+ // Only this HTTP entry path overlaps statistics with a fresh mapping.
+ JSONObject entryMetadata(String book,String chapter)throws Exception{
+  long start=System.nanoTime();
+  JSONObject result=metadata(book,chapter,()->true,true);
+  cache.put(key("entry-start",book,chapter,result.getString("item_version"),"",""),
+      new JSONObject().put("start",start));
+  return result;
+ }
+ JSONObject metadata(String book,String chapter,java.util.function.BooleanSupplier active)throws Exception{
+  return metadata(book,chapter,active,false);
+ }
+ private synchronized JSONObject metadata(String book,String chapter,java.util.function.BooleanSupplier active,boolean opening)throws Exception{
   NovelApi.id(book);NovelApi.id(chapter);
   if(!active.getAsBoolean())throw new IOException("Cancelled");
   // Offline readers do not GET the chapter first. The versioned mapping contains
@@ -97,24 +113,25 @@ final class ParagraphCommentApi {
   api.context.checkChapter(chapter);
   // Offline readers may never issue the chapter GET that normally repairs an expired profile.
   JSONObject prior=api.profile("content");
-  try{return refreshMapping(book,chapter,active,mappingKey);}
+  try{return refreshMapping(book,chapter,active,mappingKey,opening);}
   catch(NovelApi.EmptyResponse failure){
    if(!active.getAsBoolean())throw failure;
    Thread.sleep(750);
    if(!active.getAsBoolean())throw failure;
-   try{return refreshMapping(book,chapter,active,mappingKey);}
+   try{return refreshMapping(book,chapter,active,mappingKey,opening);}
    catch(NovelApi.EmptyResponse repeated){
     // Reuse any concurrent recovery and the same cooldown as ordinary reading.
     if(!active.getAsBoolean()||!api.refreshContentProfile(prior))throw repeated;
     if(!active.getAsBoolean())throw new IOException("Cancelled");
-    return refreshMapping(book,chapter,active,mappingKey);
+    return refreshMapping(book,chapter,active,mappingKey,opening);
    }
   }
  }
- JSONObject refreshMapping(String book,String chapter,java.util.function.BooleanSupplier active,String mappingKey)throws Exception{
+ private JSONObject refreshMapping(String book,String chapter,java.util.function.BooleanSupplier active,String mappingKey,boolean opening)throws Exception{
   String version=versions(book,true).optString(chapter);
   if(version.isEmpty())throw new IOException("无法确认正文版本，暂不显示段评");
   if(!active.getAsBoolean())throw new IOException("Cancelled");
+  CompletableFuture<Stats> sample=opening?startStats(book,chapter,version):null;
   JSONObject fresh=api.chapterRequest(book,chapter,api.profile("content"));
   if(!active.getAsBoolean())throw new IOException("Cancelled");
   if(!version.equals(versions(book,true).optString(chapter)))
@@ -127,13 +144,17 @@ final class ParagraphCommentApi {
   // The Android client compares the returned text with its actual local copy.
   fresh.put("item_version",version);
   cache.put(mappingKey,fresh);
+  if(sample!=null)sample.thenAccept(initial->references.prime(book,chapter,version,fresh,initial));
   return fresh;
  }
  static final long STATS_TTL=TimeUnit.MINUTES.toMillis(10);
  record Stats(JSONObject counts,String status,boolean verifying){
   Stats(JSONObject counts,String status){this(counts,status,false);}
   JSONObject response(boolean includeVerification){
-   return includeVerification?new JSONObject().put("counts",counts).put("verifying",verifying):counts;
+   if(!includeVerification)return counts;
+   JSONObject result=new JSONObject().put("counts",counts).put("verifying",verifying);
+   if("PARTIAL".equals(status))result.put("partial",true);
+   return result;
   }
  }
  private final ConcurrentMap<String,FutureTask<Stats>> pendingStats=new ConcurrentHashMap<>();
@@ -142,25 +163,38 @@ final class ParagraphCommentApi {
  private long sequence;
  void signalStats(){synchronized(changes){sequence++;changes.notifyAll();}}
  Stats confirmed(String book,String chapter,String version)throws Exception{
-  long deadline=System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(4500);
+  // The phone's five seconds also cover metadata and transport. Leave room for both.
+  long start=System.nanoTime();
+  // A recent mapping for this edition is a timing hint only, never an identity or verification shortcut.
+  CommentStore.Entry hint=cache.take(key("entry-start",book,chapter,version,"",""),1500);
+  long since=hint!=null&&!hint.stale?Math.min(start,hint.value.getLong("start")):start;
+  long partialAt=since+TimeUnit.MILLISECONDS.toNanos(4050);
+  long deadline=Math.max(start+TimeUnit.MILLISECONDS.toNanos(500),since+TimeUnit.MILLISECONDS.toNanos(4550));
   JSONObject mapping=metadata(book,chapter);
   if(!version.equals(mapping.optString("item_version")))throw new IOException("正文版本已更新，请重试段评");
   while(true){
    long observed;
    synchronized(changes){observed=sequence;}
    Stats sample=stats(book,chapter,version);
-   Stats resolved=references.resolve(book,chapter,version,mapping,sample);
+   boolean partialWindow=System.nanoTime()>=partialAt;
+   Stats resolved=references.resolve(book,chapter,version,mapping,sample,partialWindow);
+   long now=System.nanoTime();
    if(!resolved.verifying()){
     CommentStore.Entry versions=cache.get(key("versions",book,"","","",""));
     if(versions!=null&&!version.equals(versions.value.optString(chapter)))throw new IOException("正文版本已更新");
+    if("PARTIAL".equals(resolved.status()))anomaly(key("stats",book,chapter,version,"",""),
+       "event=reference_partial shown="+resolved.counts().length()+" ms="+TimeUnit.NANOSECONDS.toMillis(now-since));
     return resolved;
    }
-   long left=deadline-System.nanoTime();
-   if(left<=0)throw new IOException("段评尚未确认");
+   long left=deadline-now;
+   if(left<=0){
+    anomaly(key("stats",book,chapter,version,"",""),"event=reference_timeout sampling="+sample.verifying());
+    throw new IOException("段评尚未确认");
+   }
    synchronized(changes){
     // Coalesce completions: avoid rebuilding the cross-chapter index for each single quote.
     // Retryable empty pages can expire without signalling.
-    long until=Math.min(deadline,System.nanoTime()+TimeUnit.SECONDS.toNanos(1));
+    long until=Math.min(partialWindow?deadline:partialAt,System.nanoTime()+TimeUnit.SECONDS.toNanos(1));
     String k=key("stats",book,chapter,version,"","");
     while((left=until-System.nanoTime())>0){
      if(sequence!=observed){

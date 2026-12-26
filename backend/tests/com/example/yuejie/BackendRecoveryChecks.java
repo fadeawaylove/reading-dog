@@ -32,10 +32,64 @@ public final class BackendRecoveryChecks {
   api.stats("123","777","v1");
   ok(failed.await(4,TimeUnit.SECONDS),"confirmation failed as simulated");
   ok(api.stats("123","777","v1").counts().optInt("1")==1,"keep first response during retry delay");
-  exactReferences();movedThreads();contentRecovery();firstRead();statsCache();partialStats();
+  slowReferences();exactReferences();movedThreads();contentRecovery();firstRead();statsCache();partialStats();
   ok(retried.await(35,TimeUnit.SECONDS),"background retry without reader traffic");
   JSONObject merged=settled(api,"123","777","v1").counts();
   ok(calls.get()==3&&merged.optInt("1")==1&&merged.optInt("2")==3,"retry merges original response once");
+ }
+ // One slow thread used to discard every good bubble with a 502 at 4.5 seconds.
+ void slowReferences()throws Exception{
+  BackendContext ctx=new BackendContext(Files.createTempDirectory("reading-dog-slow-"),Path.of("backend/assets"));
+  LocalLibrary db=new LocalLibrary();
+  ctx.getBackendPrefs("api_profiles",0).edit().putString("content",fakeProfile(new NovelApi(ctx,db),"1111").toString()).commit();
+  JSONObject mapping=ChapterContent.parse("777","test","<p idx='1'>正确</p><p idx='2'>稍慢</p><p idx='3'>新版</p>").put("item_version","v1");
+  CountDownLatch release=new CountDownLatch(1);
+  AtomicInteger calls=new AtomicInteger();
+  ParagraphCommentApi api=new ParagraphCommentApi(ctx,db,(url,h,body)->{
+   if(url.contains("idea/list")){
+    JSONObject counts=new JSONObject();
+    for(String id:List.of("1","2","3"))counts.put(id,new JSONObject().put("count",9));
+    return new JSONObject().put("code",0).put("data",new JSONObject().put("data",counts)).toString();
+   }
+   int id=body.getJSONObject("business_param").getInt("para_index");
+   calls.incrementAndGet();
+   if(id==2&&!release.await(8,TimeUnit.SECONDS))throw new AssertionError("test gate expired");
+   String quote=id==1?"正确":id==2?"稍慢":"旧版";
+   JSONObject common=new JSONObject().put("group_id","777").put("content",new JSONObject().put("text","回复"))
+     .put("user_info",new JSONObject().put("base_info",new JSONObject()));
+   JSONObject expand=new JSONObject().put("book_id","123").put("para_src_content",quote)
+     .put("comment_pos",new JSONObject().put("start_para_index",id).put("end_para_index",id));
+   JSONObject item=new JSONObject().put("comment_id","c"+id).put("common",common).put("expand",expand);
+   JSONObject data=new JSONObject().put("common_list_info",new JSONObject().put("total",1))
+     .put("data_list",new JSONArray().put(new JSONObject().put("comment",item)));
+   return new JSONObject().put("code",0).put("data",data).toString();
+  });
+  api.cache.put(ParagraphCommentApi.key("mapping","123","777","","",""),mapping);
+  // v0.55 includes the previous metadata request in its 5s timer.
+  long started=System.nanoTime();
+  api.cache.put(ParagraphCommentApi.key("entry-start","123","777","v1","",""),
+      new JSONObject().put("start",started-TimeUnit.MILLISECONDS.toNanos(2750)));
+  try{
+   var ready=api.confirmed("123","777","v1");
+   long ms=TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-started);
+   ok(!ready.verifying()&&ready.counts().similar(new JSONObject().put("1",1)),
+      "only independently confirmed visible count returned while slow, never raw or obsolete");
+   ok(ms<2050&&ready.status().equals("PARTIAL"),"remaining client budget and partial status, ms="+ms);
+   ok(ready.response(true).optBoolean("partial")&&!ready.response(true).getBoolean("verifying"),
+      "v0.55 accepts individually verified results, completeness stays explicit");
+   JSONObject stats=new JSONObject().put("1",9).put("2",9).put("3",9).put("4",1);
+   api.cache.put(ParagraphCommentApi.key("reference","123","777","v1","4",""),
+       new JSONObject().put("count",1).put("dest","2").put("visible",1));
+   var pendingSample=new ParagraphCommentApi.Stats(stats,"VERIFYING",true);
+   ok(api.references.resolve("123","777","v1",mapping,pendingSample,true).verifying(),
+      "statistics still under verification cannot be finalized");
+   var moved=api.references.resolve("123","777","v1",mapping,new ParagraphCommentApi.Stats(stats,"HIT"),true);
+   ok(moved.counts().similar(ready.counts()),"moved route waits for possible native thread");
+   ok(api.comments("123","777","v1","1","","正确").getJSONArray("items").length()==1,"verified result opens exact thread");
+  }finally{release.countDown();}
+  var full=api.confirmed("123","777","v1");
+  ok(!full.verifying()&&full.counts().similar(new JSONObject().put("1",1).put("2",1))&&calls.get()==3,
+     "later request sees completed verification without repeating slow work or adding obsolete text");
  }
  void exactReferences()throws Exception{
   BackendContext ctx=new BackendContext(Files.createTempDirectory("reading-dog-refs-"),Path.of("backend/assets"));
@@ -415,6 +469,15 @@ public final class BackendRecoveryChecks {
  var zero=entryApi.confirmed("123","777","v1");
  ok(!zero.verifying()&&zero.counts().length()==0&&samples.get()==2,"cold zero confirmed");
  ok(entryApi.entry(reader,"123","777").similar(entered)&&reads.get()==1,"warm entry reuses verified body");
+ CountDownLatch began=new CountDownLatch(1);
+ ParagraphCommentApi offlineStart=new ParagraphCommentApi(ctx,new LocalLibrary(),(url,h,b)->{
+  if(url.contains("idea/list"))began.countDown();
+  if(url.contains("batch_full")&&!began.await(2,TimeUnit.SECONDS))throw new AssertionError("mapping blocked count startup");
+  return opening.request(url,h,b);
+ });
+ ok(offlineStart.entryMetadata("123","777").getString("item_version").equals("v1")
+    &&offlineStart.cache.get(ParagraphCommentApi.key("entry-start","123","777","v1","",""))!=null,
+    "metadata overlaps statistics and hands timing to the same edition");
  AtomicInteger changes=new AtomicInteger();
  ParagraphCommentApi changedApi=new ParagraphCommentApi(ctx,entryDb,(url,h,b)->{
   String raw=opening.request(url,h,b);

@@ -138,7 +138,7 @@ public final class Server {
       if(path.equals("/api/v1/chapters/revision")){
         json(x,200,publicJson(comments.revision(body.getString("book"),body.getString("chapter"),body.optBoolean("manual"))));return;
       }
-      if(path.equals("/api/v1/comments/metadata")){json(x,200,comments.metadata(body.getString("book"),body.getString("chapter")));return;}
+      if(path.equals("/api/v1/comments/metadata")){json(x,200,comments.entryMetadata(body.getString("book"),body.getString("chapter")));return;}
       if(path.equals("/api/v1/comments/confirmed")){
         var stats=comments.confirmed(body.getString("book"),body.getString("chapter"),body.getString("version"));
         x.getResponseHeaders().set("X-Stats-Cache",stats.status());

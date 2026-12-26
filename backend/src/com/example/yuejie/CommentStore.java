@@ -12,6 +12,14 @@ final class CommentStore {
     long age=System.currentTimeMillis()-times.get(k);
     return new Entry(new JSONObject(s),age<0||age>=ttlMillis);
   }
+  // Entry timing belongs to one immediately following request, never to subsequent readers.
+  synchronized Entry take(String k,long ttlMillis){
+    Entry entry=get(k,ttlMillis);
+    String value=values.remove(k);
+    times.remove(k);
+    if(value!=null)bytes-=value.length()*2L;
+    return entry;
+  }
   void put(String k,JSONObject v){put(k,v,0);}
  synchronized void put(String k,JSONObject v,long initialAgeMillis){String s=v.toString(),old=values.put(k,s);bytes+=s.length()*2L-(old==null?0:old.length()*2L);times.put(k,System.currentTimeMillis()-initialAgeMillis);while(bytes>8*1024*1024&&!values.isEmpty()){String first=values.keySet().iterator().next();bytes-=values.remove(first).length()*2L;times.remove(first);}}
 }
