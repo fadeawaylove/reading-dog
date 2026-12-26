@@ -46,7 +46,7 @@ public final class CommentPrefetchChecks extends Instrumentation {
   ui(()->reader.open(0,0));ready();
   ok(requests.get()==0&&ahead.get()==0,"fresh zero skips network and first page does not prefetch");
   comments.api.cache.getWritableDatabase().execSQL("UPDATE cache SET updated=1 WHERE k LIKE 'stats-v2:%'");
-  ui(()->{comments.snapshots.clear();reader.open(0,0);});ready();
+  ui(()->{comments.session.clear();comments.snapshots.clear();reader.open(0,0);});ready();
   ok(requests.get()==1&&comments.counts.size()==80,"expired cache waits for confirmed counts before opening");
   ReaderPaginator layout=reader.surface.frame.layout;
   ReaderSurface.Frame displayed=reader.surface.frame;
@@ -55,7 +55,7 @@ public final class CommentPrefetchChecks extends Instrumentation {
   ParagraphSnapshot expired=new ParagraphSnapshot(comments.current.metadata,comments.current.stats,1);
   comments.api.cache.getWritableDatabase().execSQL("UPDATE cache SET updated=1 WHERE k=?",new Object[]{key});
   ui(()->{
-   comments.current=expired;comments.snapshots.put(CHAPTER,expired);comments.online=()->false;
+   comments.current=expired;comments.snapshots.put(CHAPTER,expired);comments.session.remember(body,expired);comments.online=()->false;
    callActivityOnPause(reader);callActivityOnResume(reader);
   });ready();
   ok(reader.loadToken==originalToken&&reader.surface.frame==displayed&&reader.anchor==originalAnchor,"unlock after expiry keeps original page without reopening");
@@ -69,11 +69,42 @@ public final class CommentPrefetchChecks extends Instrumentation {
   until(()->ahead.get()==1&&reader.layouts.get(1)!=null&&!reader.layouts.get(1).commentParagraphs.isEmpty(),"next chapter prepared near end");
   ui(()->reader.commit(reader.adjacent(1)));
   until(()->reader.adjacent(1)!=null,"chapter boundary ready");
-  ui(()->reader.commit(reader.adjacent(1)));ready();
+  ui(()->{
+   ReaderSurface.Frame chosen=reader.adjacent(1);
+   ParagraphSnapshot selected=chosen.selected;
+   comments.snapshots.put(NEXT,new ParagraphSnapshot(selected.metadata,selected.stats,1));
+   reader.commit(chosen);
+  });ready();
+  ok(reader.index==1&&comments.current!=null&&comments.counts.size()==80,
+     "expiry between gesture selection and commit cannot change the chosen target");
   ok(ahead.get()==1&&reader.index==1&&comments.counts.size()==80,"entry reuses prefetch");
   comments.api.cache.getWritableDatabase().execSQL("UPDATE cache SET updated=1 WHERE k=?",new Object[]{key});
-  long start=SystemClock.elapsedRealtime();
-  ui(()->{comments.snapshots.remove(CHAPTER);reader.needChapter(-1);});ready();
+  // The user stayed on A beyond five minutes. Returning from B must still be local.
+  long[] times=new long[30];
+  ui(()->{
+   for(int i=0;i<times.length;i++){
+    long t=SystemClock.elapsedRealtimeNanos();
+    ReaderSurface.Frame prev=reader.adjacent(-1);
+    if(prev==null)throw new AssertionError("expired previous chapter lost");
+    reader.commit(prev);
+    times[i]=(SystemClock.elapsedRealtimeNanos()-t)/1000;
+    if(reader.index!=0||reader.surface.frame.layout!=layout||reader.surface.frame.pageIndex!=last
+        ||comments.counts.size()!=80)throw new AssertionError("changed previous frame");
+    reader.commit(reader.adjacent(1));
+   }
+  });
+  Arrays.sort(times);
+  ok(requests.get()==1&&ahead.get()==1&&reader.index==1,
+    "30 expired round trips reuse both pages and never request stats, commit us median="+times[15]+" p95="+times[28]);
+  JSONObject changed=new JSONObject(body.toString()).put("text","different");
+  JSONObject newVersion=new JSONObject(body.toString()).put("item_version","v2");
+  ok(comments.session.find(changed)==null&&comments.session.find(newVersion)==null,"visited state rejects changed text or version");
+  ui(()->{
+   comments.session.clear();
+   comments.snapshots.remove(CHAPTER);
+   reader.needChapter(-1);
+  });
+  long start=SystemClock.elapsedRealtime();ready();
   long elapsed=SystemClock.elapsedRealtime()-start;
   ok(reader.index==0&&elapsed>=4900&&elapsed<8000&&comments.counts.isEmpty(),"backwards entry times out with no stale bubbles");
   int anchor=reader.anchor;String op=version();ReaderSurface.Frame before=reader.surface.frame;
@@ -82,10 +113,25 @@ public final class CommentPrefetchChecks extends Instrumentation {
   ui(()->{callActivityOnPause(reader);callActivityOnResume(reader);});ready();
   ok(requests.get()==2&&comments.counts.isEmpty()&&reader.surface.frame==before&&reader.anchor==anchor,"unlock does not retry a timed-out chapter");
   ui(()->reader.open(0,0));ready();
+  ok(requests.get()==2&&comments.counts.isEmpty(),"session remembers deliberate no-bubble entry");
+  ui(()->{comments.session.clear();reader.open(0,0);});ready();
   ok(requests.get()==3&&comments.counts.size()==80,"real reentry requests missing snapshot");
   ui(()->reader.open(0,0));ready();
   ok(requests.get()==3,"reopening within five minutes reuses confirmed counts");
   comments.api.remote=this::remote;
+  ReadingSession history=new ReadingSession(BOOK);
+  history.remember(body,expired);
+  for(int i=0;i<6;i++)history.remember(new JSONObject().put("id","id"+i).put("item_version","1").put("text","x"),null);
+  ok(history.find(body)!=null&&history.find(body).bubbles==null&&history.find(newVersion)==null,
+     "reclaimed history cannot attach an old mapping");
+  ReadingSession local=new ReadingSession(BOOK);
+  local.remember(body,comments.current);local.trim(0);
+  comments.api.cache.getWritableDatabase().execSQL("UPDATE cache SET updated=1 WHERE k=?",new Object[]{key});
+  local.restore(body,comments.api);
+  ok(local.find(body)!=null&&local.find(body).bubbles!=null&&local.find(body).bubbles.counts.size()==80
+      &&requests.get()==3,"evicted page restores confirmed bubbles locally without checking age or going online");
+  local.trim(0);local.restore(changed,comments.api);
+  ok(local.find(changed)==null,"disk recovery requires exact original text");
  }
  void pageAhead()throws Exception{
   ui(()->{reader.settings.commentPrefetch=true;reader.settings.save();});hold("0","c2");ui(()->comments.open(0));until(()->comments.displayed.size()==20&&count("0","c2")==1,"second page prefetch without scroll");

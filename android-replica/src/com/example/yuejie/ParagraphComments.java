@@ -4,7 +4,11 @@ import android.graphics.Color;import android.view.*;import android.widget.*;impo
 final class ParagraphComments {
  final ReaderActivity a;ParagraphCommentApi api;final CommentExecutor worker=new CommentExecutor();CommentPages pages;
  String chapterId="",version="",paraId="",paraText="",cursor="";JSONObject metadata,stats;final Map<Integer,Long> counts=new HashMap<>();final Map<String,ParagraphSnapshot> snapshots=new ConcurrentHashMap<>();volatile int panelGeneration;volatile boolean closed;boolean loading,more,cacheOnly;FrameLayout layer,imageLayer;LinearLayout panel,rows;ListView commentList;BaseAdapter adapter;final List<JSONObject> displayed=new ArrayList<>();TextView status,footer,emptyState;final Set<String> seen=new HashSet<>();final List<String> imageUrls=new ArrayList<>();
- ParagraphComments(ReaderActivity a){this.a=a;online=()->SyncEngine.online(a);api=new ParagraphCommentApi(a,a.library);pages=new CommentPages(api,worker);registerNetwork();}
+ final ReadingSession session;
+ ParagraphComments(ReaderActivity a){this.a=a;
+  Object retained=a.getLastNonConfigurationInstance();
+  session=retained instanceof ReadingSession&&Objects.equals(a.bookId,((ReadingSession)retained).book)
+      ?(ReadingSession)retained:new ReadingSession(a.bookId);online=()->SyncEngine.online(a);api=new ParagraphCommentApi(a,a.library);pages=new CommentPages(api,worker);registerNetwork();}
  volatile int nearbyGeneration;String nearbyWindow="";
  android.net.ConnectivityManager network;android.net.ConnectivityManager.NetworkCallback networkCallback;
  void networkRecovered(){if(closed||!a.foreground)return;if(a.revisions!=null)a.revisions.check(false,false);cache().resetFailures();if(layer!=null){pageFailed=false;for(String requested:new ArrayList<>(panelPages.keySet())){CommentStore.Entry entry=cache().cached(scope(),requested);if(entry==null||entry.stale){retryPage(requested);return;}}if(displayed.isEmpty())load(false);else ensureAhead();}else nearby();}
@@ -14,8 +18,9 @@ final class ParagraphComments {
  boolean mappingStale;
  void metadataChanged(JSONObject value){String next=value.optString("item_version");if(layer!=null&&!panelVersion.equals(next))dismiss();metadata=value;version=next;mappingStale=false;}
  boolean versionProblem(Exception error){String message=error==null?"":error.getMessage();return message!=null&&(message.contains("正文版本")||message.contains("正文已更新")||message.contains("映射不一致"));}
- void mappingInvalid(String id){if(!id.equals(chapterId))return;a.revisions.mismatch(id);mappingStale=true;stopWarm();snapshots.remove(id);api.cache.remove(ParagraphCommentApi.key("mapping",a.bookId,id,"","",""));cache().prune();if(layer!=null){loading=false;pageFailed=true;status.setText("正文版本已变化 · 请重新进入本章");footer.setText("请重新进入本章");footer.setOnClickListener(view->dismiss());}}
+ void mappingInvalid(String id){if(!id.equals(chapterId))return;a.revisions.mismatch(id);mappingStale=true;stopWarm();forget(id);api.cache.remove(ParagraphCommentApi.key("mapping",a.bookId,id,"","",""));cache().prune();if(layer!=null){loading=false;pageFailed=true;status.setText("正文版本已变化 · 请重新进入本章");footer.setText("请重新进入本章");footer.setOnClickListener(view->dismiss());}}
  void nearby(){
+  if(mappingStale)return;
   if(closed||mappingStale||layer!=null||!a.foreground||!a.settings.comments||!a.settings.commentPrefetch||a.surface==null||a.surface.frame==null||a.chapter==null)return;
   ReaderSurface.Frame frame=a.surface.frame;int at=frame.pageIndex,end=Math.min(frame.layout.pages.size()-1,at+2);ReaderPaginator.Page first=frame.layout.pages.get(at),last=frame.layout.pages.get(end);
   String window=chapterId+":"+version+":"+at+":"+a.index+":"+first.start+":"+last.end;if(!window.equals(nearbyWindow)){nearbyGeneration++;nearbyWindow=window;}final int token=nearbyGeneration;
@@ -87,7 +92,20 @@ final class ParagraphComments {
    }
   }
  }
+ void forget(String id){session.forget(id);snapshots.remove(id);}
  void beforeEntry(JSONObject body,Ready entry){
+  ReadingSession.Decision shown=a.settings.comments?session.find(body):null;
+  if(shown!=null){
+   if(attempt!=null)attempt.cancel();
+   if(session.canRestore(body)){
+    NovelApi.async(a.entryWorker,()->{
+     session.restore(body,api);
+     ReadingSession.Decision restored=session.find(body);
+     return restored==null?null:restored.bubbles;
+    },(value,error)->entry.accept(value));
+   }else entry.accept(shown.bubbles);
+   return;
+  }
   String id=body.optString("id");
   if(attempt!=null){
    if(a.settings.comments&&attempt.id.equals(id)&&attempt.body.optString("text").equals(body.optString("text"))
@@ -103,13 +121,21 @@ final class ParagraphComments {
  }
  ParagraphSnapshot prepared(JSONObject body){
   if(body==null||!a.settings.comments)return null;
+  ReadingSession.Decision shown=session.find(body);
+  if(shown!=null)return shown.bubbles;
   ParagraphSnapshot value=snapshots.get(body.optString("id"));
   return value!=null&&value.fresh(body)?value:null;
  }
  boolean ready(JSONObject body,ReaderPaginator layout){
   if(!a.settings.comments)return true;
-  ParagraphSnapshot value=prepared(body);
-  return value!=null&&layout.commentParagraphs.equals(value.counts.keySet());
+  return ready(body,layout,prepared(body));
+ }
+ boolean ready(JSONObject body,ReaderPaginator layout,ParagraphSnapshot value){
+  if(body==null)return false;
+  if(!a.settings.comments)return true;
+  if(value!=null)return value.matches(body)&&layout.commentParagraphs.equals(value.counts.keySet());
+  ReadingSession.Decision shown=session.find(body);
+  return shown!=null&&shown.bubbles==null&&layout.commentParagraphs.isEmpty();
  }
  void stopWarm(){
   nearbyGeneration++;nearbyWindow="";cache().prune();
@@ -121,13 +147,17 @@ final class ParagraphComments {
   JSONObject next=a.chapters.get(a.index+1);
   String id=a.chapterId(a.index+1);
   if(next==null||!id.equals(next.optString("id"))||attempt!=null||!window.beginPrefetch(id,frame.pageIndex,frame.layout.pages.size()))return;
-  if(prepared(next)==null)new Attempt(next,null).start();
+  if(session.find(next)==null&&prepared(next)==null)new Attempt(next,null).start();
  }
  void enter(JSONObject data,ParagraphSnapshot value){
   if(attempt!=null)attempt.cancel();
   window.entered();stopWarm();dismiss();
   chapterId=data.optString("id");mappingStale=false;
   current=value!=null&&value.matches(data)?value:null;
+  if(a.settings.comments){
+   session.remember(data,current);
+   if(current!=null)snapshots.put(chapterId,current);else snapshots.remove(chapterId);
+  }
   metadata=null;stats=null;version="";counts.clear();
   if(current!=null){metadataChanged(current.metadata);stats=current.stats;counts.putAll(current.counts);}
   Set<String> keep=new HashSet<>();keep.add(chapterId);
@@ -136,8 +166,13 @@ final class ParagraphComments {
  }
  Map<Integer,Long> counts(String id){
   if(id.equals(chapterId))return counts;
-  ParagraphSnapshot value=snapshots.get(id);
-  return value==null?Collections.emptyMap():value.counts;
+  for(JSONObject body:a.chapters.values())if(id.equals(body.optString("id"))){
+   ReadingSession.Decision shown=session.find(body);
+   ParagraphSnapshot value=shown!=null?shown.bubbles:snapshots.get(id);
+   if(value!=null&&value.matches(body))return value.counts;
+   break;
+  }
+  return Collections.emptyMap();
  }
  void retry(){
   // A settings change can reuse an existing snapshot, but never starts a stats request.

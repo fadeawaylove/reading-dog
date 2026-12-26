@@ -8,12 +8,14 @@ public final class ReaderActivity extends Activity implements ReaderSurface.Host
  interface DirectorySource{JSONArray fetch(String book,boolean force)throws Exception;}
  DirectorySource directorySource;boolean refreshingDirectory=false;
  final ExecutorService directoryWorker=Executors.newSingleThreadExecutor();Future<?> entryDirectoryTask;
- boolean deferredLayout;ParagraphSnapshot pendingBubbles;JSONObject pendingChapter;int pendingIndex,pendingAnchor,layoutJob;boolean pendingRemote;Runnable loadingNotice;
+ boolean deferredLayout;ParagraphSnapshot pendingBubbles;JSONObject pendingChapter;int pendingIndex,pendingAnchor;volatile int layoutJob;boolean pendingRemote;Runnable loadingNotice;
  void cancelLoadingNotice(){if(loadingNotice!=null){handler.removeCallbacks(loadingNotice);loadingNotice=null;}}
  void chapterLoading(int token){cancelLoadingNotice();clearMessage();int delay=settings.loadingNoticeDelay();loadingNotice=()->{loadingNotice=null;if(!destroyed&&foreground&&busy&&token==loadToken)message("正在加载章节…",null);};if(surface.frame==null||delay==0)loadingNotice.run();else handler.postDelayed(loadingNotice,delay);}
  void mergePendingDirectory(){if(pendingEntryDirectory==null||directory==null)return;JSONArray data=pendingEntryDirectory;pendingEntryDirectory=null;if(data.length()<=directory.length())return;for(int i=0;i<directory.length();i++)if(data.optJSONObject(i)==null||!chapterId(i).equals(data.optJSONObject(i).optString("id")))return;directory=data;bookPages=null;pageIndexKey="";pageIndexToken++;}
  void displayFrame(ReaderSurface.Frame frame,boolean movement){mergePendingDirectory();surface.setFrame(new ReaderSurface.Frame(frame.id,frame.title,frame.chapterIndex,directory.length(),frame.layout,frame.pageIndex));}
  boolean entryDirectoryRequested,entryDirectoryLoading;int entryDirectoryToken;JSONArray pendingEntryDirectory;
+ String restoredId="";
+ @Override public Object onRetainNonConfigurationInstance(){return comments==null?null:comments.session;}
  String observedDirectoryChapter="",directoryRequestChapter="",queuedDirectoryChapter="";
  boolean inLastFiveChapters(){return directory!=null&&directory.length()-index<=5;}
  void refreshDirectoryOnEntry(){
@@ -40,7 +42,6 @@ public final class ReaderActivity extends Activity implements ReaderSurface.Host
  void stopEntryDirectoryRefresh(){entryDirectoryToken++;entryDirectoryLoading=false;entryDirectoryRequested=false;observedDirectoryChapter="";directoryRequestChapter="";queuedDirectoryChapter="";pendingEntryDirectory=null;if(entryDirectoryTask!=null)entryDirectoryTask.cancel(false);}
  public void idle(){applyPendingEntryDirectory();drainDirectoryChapterCheck();}
  void applyPendingEntryDirectory(){
-  if(settings!=null&&settings.einkStable)return;
   if(pendingEntryDirectory==null||destroyed||!foreground||busy||surface.frame==null||surface.animating()||surface.dragging||menuVisible)return;
   JSONArray data=pendingEntryDirectory;pendingEntryDirectory=null;
   // A silent append preserves every existing chapter index and prepared page.
@@ -48,19 +49,31 @@ public final class ReaderActivity extends Activity implements ReaderSurface.Host
   if(data.length()<=directory.length())return;
   for(int i=0;i<directory.length();i++)if(!chapterId(i).equals(data.optJSONObject(i)==null?"":data.optJSONObject(i).optString("id")))return;
   directory=data;bookPages=null;pageIndexKey="";pageIndexToken++;
-  ReaderSurface.Frame f=surface.frame;surface.setFrame(new ReaderSurface.Frame(f.id,f.title,index,data.length(),f.layout,f.pageIndex));
-  save();prepareNeighbors();startBookPages(true);
+  // Keep the current ink page untouched, but prepare a newly discovered successor immediately.
+  if(!settings.einkStable){
+   ReaderSurface.Frame f=surface.frame;
+   surface.setFrame(new ReaderSurface.Frame(f.id,f.title,index,data.length(),f.layout,f.pageIndex));
+  }
+  prepareNeighbors();startBookPages(true);
  }
  ReaderImagePreview bodyPreview;
  ChapterRevisions revisions;
  ParagraphComments comments;BookPageIndex bookPages;String pageIndexKey="";int pageIndexToken;
  ChapterSource source;ChapterPrefetcher prefetcher;boolean foreground=false;
- LocalLibrary library;NovelApi api;ReaderSettings settings;String bookId,name;JSONArray directory;ReaderSurface surface;FrameLayout root,overlay;LinearLayout topMenu,bottomMenu,panel;TextView notice;boolean menuVisible=false,busy=false,destroyed=false;String panelKind="";int index=0,anchor=0,width=0,height=0,revision=0,loadToken=0;int battery=100;JSONObject chapter;final Map<Integer,JSONObject> chapters=new ConcurrentHashMap<>();final Map<Integer,ReaderPaginator> layouts=new ConcurrentHashMap<>();final Set<Integer> fetching=Collections.synchronizedSet(new HashSet<>());final ExecutorService typesetter=Executors.newSingleThreadExecutor();final Handler handler=new Handler(Looper.getMainLooper());Runnable retry;
+ LocalLibrary library;NovelApi api;ReaderSettings settings;String bookId,name;JSONArray directory;ReaderSurface surface;FrameLayout root,overlay;LinearLayout topMenu,bottomMenu,panel;TextView notice;boolean menuVisible=false,busy=false,destroyed=false;String panelKind="";int index=0,anchor=0,width=0,height=0,revision=0,loadToken=0;int battery=100;JSONObject chapter;final Map<Integer,JSONObject> chapters=new ConcurrentHashMap<>();final Map<Integer,ReaderPaginator> layouts=new ConcurrentHashMap<>();final Set<Integer> fetching=Collections.synchronizedSet(new HashSet<>());final ExecutorService typesetter=Executors.newSingleThreadExecutor();
+ // A foreground miss must be able to start even when all general prefetch workers are busy.
+ final ExecutorService entryWorker=Executors.newSingleThreadExecutor();
+ final ExecutorService neighborTypesetter=Executors.newSingleThreadExecutor(task->new Thread(()->{
+  android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+  task.run();
+ },"reader-neighbor"));
+ volatile int neighborGeneration;
+ final Handler handler=new Handler(Looper.getMainLooper());Runnable retry;
  int d(float n){return dp(this,n);}int ink(){return settings.ink();}int muted(){return settings.muted();}int accent(){return settings.accent();}
  public void onCreate(Bundle state){super.onCreate(state);library=new LocalLibrary(this);api=new NovelApi(this,library);directorySource=(book,force)->api.directory(book,force);source=new ChapterSource(){
   public JSONObject fetch(String book,String id)throws Exception{return api.chapter(book,id);}
   public JSONObject entry(String book,String id)throws Exception{return api.chapter(book,id,false,true);}
- };NovelApi backgroundApi=new NovelApi(this,library);prefetcher=new ChapterPrefetcher((book,id)->backgroundApi.chapter(book,id),(book,id)->library.hasChapter(book,id),()->handler.post(()->{if(!destroyed&&foreground&&comments!=null)comments.warmUpcoming();}));settings=new ReaderSettings(this);bookId=getIntent().getStringExtra("book_id");name=getIntent().getStringExtra("book_name");if(bookId==null){finish();return;}if(name==null)name="正在阅读";if(state!=null){index=state.getInt("index");anchor=state.getInt("offset");}Intent batteryIntent=registerReceiver(null,new IntentFilter(Intent.ACTION_BATTERY_CHANGED));if(batteryIntent!=null)battery=Math.round(100f*batteryIntent.getIntExtra("level",100)/Math.max(1,batteryIntent.getIntExtra("scale",100)));root=new FrameLayout(this);root.setBackgroundColor(settings.paper());surface=new ReaderSurface(this,settings,this);root.addView(surface,new FrameLayout.LayoutParams(-1,-1));overlay=new FrameLayout(this);root.addView(overlay,new FrameLayout.LayoutParams(-1,-1));setContentView(root);comments=new ParagraphComments(this);revisions=new ChapterRevisions(this);immersive();applyBrightness();handler.postDelayed(tick,30000);message("正在翻开故事…",null);final boolean restored=state!=null&&state.containsKey("index");
+ };prefetcher=new ChapterPrefetcher((book,id)->api.chapter(book,id),(book,id)->library.hasChapter(book,id),()->handler.post(()->{if(!destroyed&&foreground&&comments!=null)comments.warmUpcoming();}));settings=new ReaderSettings(this);bookId=getIntent().getStringExtra("book_id");name=getIntent().getStringExtra("book_name");if(bookId==null){finish();return;}if(name==null)name="正在阅读";if(state!=null){restoredId=state.getString("chapter","");index=state.getInt("index");anchor=state.getInt("offset");}Intent batteryIntent=registerReceiver(null,new IntentFilter(Intent.ACTION_BATTERY_CHANGED));if(batteryIntent!=null)battery=Math.round(100f*batteryIntent.getIntExtra("level",100)/Math.max(1,batteryIntent.getIntExtra("scale",100)));root=new FrameLayout(this);root.setBackgroundColor(settings.paper());surface=new ReaderSurface(this,settings,this);root.addView(surface,new FrameLayout.LayoutParams(-1,-1));overlay=new FrameLayout(this);root.addView(overlay,new FrameLayout.LayoutParams(-1,-1));setContentView(root);comments=new ParagraphComments(this);revisions=new ChapterRevisions(this);immersive();applyBrightness();handler.postDelayed(tick,30000);message("正在翻开故事…",null);final boolean restored=state!=null&&state.containsKey("index");
  SyncEngine.Opening opening=!restored&&getIntent().getIntExtra("chapter_index",-1)<0
      ?SyncEngine.get(this).opening():null;
  NovelApi.async(()->{
@@ -85,7 +98,15 @@ public final class ReaderActivity extends Activity implements ReaderSurface.Host
    directory=data;
    int requested=getIntent().getIntExtra("chapter_index",-1);
    if(restored){
-     index=Math.max(0,Math.min(index,data.length()-1));
+     if(!restoredId.isEmpty()){
+       int found=-1;
+       for(int i=0;i<data.length();i++)if(restoredId.equals(chapterId(i))){found=i;break;}
+       if(found<0){
+        if(!refreshed&&SyncEngine.online(this))retryOpening(true);else missingChapter();
+        return;
+       }
+       index=found;
+     }else index=Math.max(0,Math.min(index,data.length()-1));
      savedChapter=chapterId(index);
      savedOffset=anchor;
    }else if(requested>=0){
@@ -156,10 +177,16 @@ public final class ReaderActivity extends Activity implements ReaderSurface.Host
  public boolean charging(){BatteryManager manager=(BatteryManager)getSystemService(BATTERY_SERVICE);return manager!=null&&manager.isCharging();}
  public void sized(int w,int h){if(w==width&&h==height)return;width=w;height=h;layouts.clear();revision++;bookPages=null;pageIndexKey="";pageIndexToken++;if(chapter!=null||pendingChapter!=null)reflow();}
  void message(String text,Runnable retry){this.retry=retry;if(notice==null){notice=PaperUi.text(this,"",13,muted());notice.setGravity(Gravity.CENTER);notice.setPadding(d(20),d(14),d(20),d(14));notice.setOnClickListener(v->{if(this.retry!=null)this.retry.run();});FrameLayout.LayoutParams lp=new FrameLayout.LayoutParams(-1,-2,Gravity.CENTER);lp.leftMargin=d(24);lp.rightMargin=d(24);root.addView(notice,lp);}notice.setText(text+(retry==null?"":"  ·  点击重试"));notice.setTextColor(muted());notice.setBackground(bg(this,settings.surface(),10));notice.setVisibility(View.VISIBLE);notice.bringToFront();if(chapter!=null){FrameLayout.LayoutParams lp=(FrameLayout.LayoutParams)notice.getLayoutParams();lp.gravity=Gravity.TOP;lp.topMargin=d(42);notice.setLayoutParams(lp);}}
- void clearMessage(){if(notice!=null)notice.setVisibility(View.GONE);retry=null;}
+ void clearMessage(){if(notice!=null){notice.setVisibility(View.GONE);notice.setText("");}retry=null;}
  String chapterId(int i){return directory.optJSONObject(i).optString("id");}
  void open(int target,int offset){open(target,offset,false);}
- void open(int target,int offset,boolean remote){if(bodyPreview!=null){bodyPreview.dismiss();bodyPreview=null;}if(directory==null||target<0||target>=directory.length())return;prefetcher.cancel();if(comments!=null){comments.stopWarm();comments.dismiss();}if(!remote)save();hideOverlays();busy=true;pendingChapter=null;int token=++loadToken;chapterLoading(token);JSONObject available=chapters.get(target);if(available!=null){finishOpen(target,offset,available,token,remote);return;}final boolean bubbles=settings.comments;final String targetId=chapterId(target);NovelApi.async(()->bubbles?source.entry(bookId,targetId):source.fetch(bookId,targetId),(data,error)->{if(destroyed||token!=loadToken)return;if(error!=null){cancelLoadingNotice();busy=false;
+ void open(int target,int offset,boolean remote){if(bodyPreview!=null){bodyPreview.dismiss();bodyPreview=null;}if(directory==null||target<0||target>=directory.length())return;neighborGeneration++;prefetcher.cancel();if(comments!=null){comments.stopWarm();comments.dismiss();}if(!remote)save();hideOverlays();busy=true;pendingChapter=null;int token=++loadToken;chapterLoading(token);JSONObject available=chapters.get(target);
+  if(revisions.deferred!=null&&chapterId(target).equals(revisions.deferred.optString("id")))available=revisions.deferred;
+  if(available!=null&&!chapterId(target).equals(available.optString("id")))available=null;
+  if(available!=null){finishOpen(target,offset,available,token,remote);return;}final boolean bubbles=settings.comments;final String targetId=chapterId(target);NovelApi.async(entryWorker,()->bubbles?source.entry(bookId,targetId):source.fetch(bookId,targetId),(data,error)->{if(destroyed||token!=loadToken)return;if(error==null&&(data==null||!targetId.equals(data.optString("id"))||target>=directory.length()||!targetId.equals(chapterId(target)))){
+  cancelLoadingNotice();busy=false;message("章节已变动，请重新选择",null);return;
+ }
+ if(error!=null){cancelLoadingNotice();busy=false;
  OfflineStore local=new OfflineStore(library,bookId);
  if(!local.saved.contains(chapterId(target))&&!local.saved.isEmpty()){
    if(chapter==null){
@@ -191,7 +218,7 @@ public final class ReaderActivity extends Activity implements ReaderSurface.Host
    NovelApi.async(()->withBubbles?source.entry(bookId,next):source.fetch(bookId,next),(body,error)->{
     if(destroyed||!foreground||token!=loadToken||body==null||!next.equals(body.optString("id"))
        ||target+1>=directory.length()||!next.equals(chapterId(target+1)))return;
-    chapters.putIfAbsent(target+1,body);
+    chapters.putIfAbsent(target+1,body);trimPages(ReadingSession.CAPACITY);
     if(!busy&&index==target)comments.warmUpcoming();
    });
   }
@@ -201,12 +228,17 @@ public final class ReaderActivity extends Activity implements ReaderSurface.Host
  }
  void layoutEntry(int target,int offset,JSONObject data,boolean remote,ParagraphSnapshot bubbles){
   pendingBubbles=bubbles;pendingChapter=data;pendingIndex=target;pendingAnchor=offset;pendingRemote=remote;revision++;reflow();}
- void reflow(){final JSONObject data=pendingChapter!=null?pendingChapter:chapter;if(data==null||width<1||height<1)return;busy=true;surface.cancelAnimation();final int rev=revision,token=loadToken,job=++layoutJob,chapterIndex=pendingChapter!=null?pendingIndex:index,w=width,h=height,requested=pendingChapter!=null?pendingAnchor:anchor;final boolean opening=pendingChapter!=null,remote=pendingRemote;final ReaderSettings snapshot=new ReaderSettings(this);
+ void reflow(){neighborGeneration++;final JSONObject data=pendingChapter!=null?pendingChapter:chapter;if(data==null||width<1||height<1)return;busy=true;surface.cancelAnimation();final int rev=revision,token=loadToken,job=++layoutJob,chapterIndex=pendingChapter!=null?pendingIndex:index,w=width,h=height,requested=pendingChapter!=null?pendingAnchor:anchor;final boolean opening=pendingChapter!=null,remote=pendingRemote;final ReaderSettings snapshot=new ReaderSettings(this);
   final ParagraphSnapshot bubbles=opening?pendingBubbles:comments.current;
   final Map<Integer,Long> inlineCounts=snapshot.comments&&bubbles!=null&&bubbles.matches(data)?bubbles.counts:Collections.emptyMap();
-  typesetter.execute(()->{try{ReaderPaginator layout=new ReaderPaginator(data.optString("text"),data.optString("title"),w,h,getResources().getDisplayMetrics().density,getResources().getDisplayMetrics().scaledDensity,snapshot,inlineCounts,data.optJSONArray("images"));handler.post(()->{if(destroyed||rev!=revision||token!=loadToken||job!=layoutJob)return;
+  ReaderPaginator cached=layouts.get(chapterIndex);
+  JSONObject prior=chapters.get(chapterIndex);
+  boolean reuse=opening&&cached!=null&&prior!=null&&sameEdition(prior,data)
+      &&cached.width==w&&cached.height==h&&cached.comments==snapshot.comments
+      &&cached.commentParagraphs.equals(inlineCounts.keySet());
+  typesetter.execute(()->{if(job!=layoutJob||destroyed)return;try{ReaderPaginator layout=reuse?cached:new ReaderPaginator(data.optString("text"),data.optString("title"),w,h,getResources().getDisplayMetrics().density,getResources().getDisplayMetrics().scaledDensity,snapshot,inlineCounts,data.optJSONArray("images"),()->job!=layoutJob);handler.post(()->{if(destroyed||rev!=revision||token!=loadToken||job!=layoutJob)return;
    if(!foreground){deferredLayout=true;return;}deferredLayout=false;
-   if(opening){layouts.clear();index=chapterIndex;chapter=data;pendingChapter=null;if(remote){savedChapter=data.optString("id");savedOffset=requested;}}
+   if(opening){index=chapterIndex;chapter=data;pendingChapter=null;if(remote){savedChapter=data.optString("id");savedOffset=requested;}}
    if(opening){pendingBubbles=null;comments.enter(data,bubbles);}chapters.put(index,data);layouts.put(index,layout);int page=layout.locate(ChapterRevisions.displayOffset(data,requested));
    // Keep the exact cross-device character anchor until a real page turn.
    boolean keepAnchor=remote||(data.optString("id").equals(savedChapter)&&requested==savedOffset);
@@ -217,9 +249,32 @@ public final class ReaderActivity extends Activity implements ReaderSurface.Host
  void refreshBody(boolean force){if(busy||chapter==null)return;final int target=index,offset=anchor,token=++loadToken;final String id=chapter.optString("id");busy=true;message("正在更新正文图片…",null);NovelApi.async(()->api.chapter(bookId,id,force),(data,error)->{if(destroyed||token!=loadToken)return;if(error!=null){busy=false;message(error,()->refreshBody(force));return;}layoutEntry(target,offset,data,false,comments.current);});}
  public void image(BodyImages.Image image){if(busy||surface.animating()||surface.dragging)return;surface.images.request(image.url,true);if(bodyPreview!=null)bodyPreview.dismiss();bodyPreview=new ReaderImagePreview(this,image.url);bodyPreview.show();}
  public void paragraph(int start){if(comments!=null)comments.open(start);}
+ static boolean sameEdition(JSONObject a,JSONObject b){
+  for(String key:new String[]{"id","item_version","text","title","images"})
+   if(!a.optString(key).equals(b.optString(key)))return false;
+  return true;
+ }
+ final LinkedHashSet<Integer> recent=new LinkedHashSet<>();
+ void trimPages(int limit){
+  recent.retainAll(chapters.keySet());
+  for(int pos:chapters.keySet())recent.add(pos);
+  recent.remove(index);recent.add(index);
+  Iterator<Integer> it=recent.iterator();
+  while(it.hasNext()&&recent.size()>limit){
+   int pos=it.next();
+   if(Math.abs(pos-index)<=1)continue;
+   it.remove();chapters.remove(pos);layouts.remove(pos);
+  }
+ }
+ @Override public void onTrimMemory(int level){
+  super.onTrimMemory(level);
+  if(level>=TRIM_MEMORY_RUNNING_LOW&&comments!=null){
+   trimPages(3);comments.session.trim(3);
+  }
+ }
  void prepareNeighbors(){prepareNeighbors(false);}
- void prepareNeighbors(boolean entered){applyPendingEntryDirectory();refreshDirectoryOnEntry();drainDirectoryChapterCheck();revisions.enter();if(comments!=null)comments.nearby();surface.warmPages();for(int i:new int[]{index+1,index-1})prepare(i);warmUpcoming();for(Integer i:new ArrayList<>(chapters.keySet()))if(Math.abs(i-index)>1){chapters.remove(i);layouts.remove(i);}}
- void prepare(int target){if(directory==null||target<0||target>=directory.length()||layouts.containsKey(target)||!fetching.add(target))return;final int rev=revision,w=width,h=height;
+ void prepareNeighbors(boolean entered){revisions.leaveIfNeeded();applyPendingEntryDirectory();refreshDirectoryOnEntry();drainDirectoryChapterCheck();revisions.enter();if(comments!=null)comments.nearby();surface.warmPages();for(int i:new int[]{index+1,index-1})prepare(i);warmUpcoming();trimPages(ReadingSession.CAPACITY);}
+ void prepare(int target){if(directory==null||target<0||target>=directory.length()||layouts.containsKey(target)||!fetching.add(target))return;final int rev=revision,w=width,h=height,generation=neighborGeneration;
   final String id=chapterId(target);
   final ReaderSettings snapshot=new ReaderSettings(this);
   ReaderSurface.Frame current=surface.frame;
@@ -231,34 +286,70 @@ public final class ReaderActivity extends Activity implements ReaderSurface.Host
    final JSONObject value=data;
    // Begin bubble verification as soon as the body arrives, before pagination.
    handler.post(()->{
-    if(!destroyed&&foreground&&!busy&&rev==revision&&target==index+1&&target<directory.length()
+    if(!destroyed&&foreground&&!busy&&generation==neighborGeneration&&rev==revision&&target==index+1&&target<directory.length()
        &&id.equals(chapterId(target))&&id.equals(value.optString("id"))){
-     chapters.put(target,value);comments.warmUpcoming();
+     chapters.put(target,value);trimPages(ReadingSession.CAPACITY);comments.warmUpcoming();
     }
    });
-   final ParagraphSnapshot prepared=comments.prepared(value);
-   final Map<Integer,Long> inlineCounts=prepared==null?Collections.emptyMap():prepared.counts;typesetter.execute(()->{try{ReaderPaginator layout=new ReaderPaginator(value.optString("text"),value.optString("title"),w,h,getResources().getDisplayMetrics().density,getResources().getDisplayMetrics().scaledDensity,snapshot,inlineCounts,value.optJSONArray("images"));handler.post(()->{fetching.remove(target);if(!destroyed&&target!=index&&Math.abs(target-index)<=1){if(rev==revision&&prepared==comments.prepared(value)){chapters.put(target,value);layouts.put(target,layout);comments.warmUpcoming();if(bookPages!=null&&bookPages.record(value.optString("id"),layout))surface.invalidate();surface.warmPages();}else prepare(target);}});}catch(Exception e){fetching.remove(target);}});}catch(Exception e){fetching.remove(target);}});}
+   neighborTypesetter.execute(()->{
+    try{
+     if(generation!=neighborGeneration)throw new CancellationException();
+     if(snapshot.comments)comments.session.restore(value,comments.api);
+     ParagraphSnapshot prepared=comments.prepared(value);
+     Map<Integer,Long> counts=prepared==null?Collections.emptyMap():prepared.counts;
+     ReaderPaginator layout=new ReaderPaginator(value.optString("text"),value.optString("title"),w,h,
+       getResources().getDisplayMetrics().density,getResources().getDisplayMetrics().scaledDensity,
+       snapshot,counts,value.optJSONArray("images"),()->generation!=neighborGeneration);
+     handler.post(()->{
+      fetching.remove(target);
+      if(destroyed||busy||target==index||Math.abs(target-index)>1||target>=directory.length())return;
+      if(generation!=neighborGeneration||rev!=revision||!id.equals(chapterId(target))
+          ||!id.equals(value.optString("id"))||prepared!=comments.prepared(value)){
+       if(id.equals(value.optString("id")))prepare(target);
+       return;
+      }
+      chapters.put(target,value);layouts.put(target,layout);trimPages(ReadingSession.CAPACITY);comments.warmUpcoming();
+      if(bookPages!=null&&bookPages.record(id,layout))surface.invalidate();
+      surface.warmPages();
+     });
+    }catch(CancellationException ignored){
+     handler.post(()->{
+      fetching.remove(target);
+      if(!destroyed&&!busy&&foreground&&Math.abs(target-index)==1)prepare(target);
+     });
+    }catch(Exception failure){fetching.remove(target);}
+   });
+  }catch(Exception failure){fetching.remove(target);}});
+ }
  void neighborCommentsChanged(String id){if(destroyed||directory==null)return;for(int target:new int[]{index-1,index+1})if(target>=0&&target<directory.length()&&id.equals(chapterId(target))){layouts.remove(target);prepare(target);}surface.refreshVisuals();surface.warmPages();surface.invalidate();}
  void warmUpcoming(){if(!foreground||destroyed||directory==null||prefetcher==null)return;List<String> ids=new ArrayList<>();for(int i=0;i<directory.length();i++)ids.add(chapterId(i));prefetcher.update(bookId,ids,index);if(comments!=null)comments.warmUpcoming();}
  final Runnable remoteChanged=()->showRemoteProgress();
  void showRemoteProgress(){if(!foreground||destroyed||busy||directory==null||surface==null||surface.frame==null)return;JSONObject remote=LibrarySync.readerPosition(library.getReadableDatabase(),bookId,chapter.optString("id"),anchor);if(remote==null)return;if(remote.optString("chapter").equals(chapter.optString("id"))&&remote.optInt("offset")==anchor)return;message("另一设备有新进度 · 点击继续",()->{JSONObject target=LibrarySync.readerPosition(library.getReadableDatabase(),bookId,chapter.optString("id"),anchor);if(target==null)return;for(int i=0;i<directory.length();i++)if(chapterId(i).equals(target.optString("chapter"))){LibrarySync.acceptDeferred(library.getWritableDatabase(),bookId);open(i,target.optInt("offset"),true);return;}message("远端章节尚未出现在本地目录，请刷新目录",()->loadDirectory());});}
  @Override protected void onResume(){super.onResume();SyncEngine.activeBook=bookId;SyncEngine.listeners.add(remoteChanged);foreground=true;if(deferredLayout){deferredLayout=false;reflow();}refreshFontSelection();refreshDirectoryOnEntry();if(surface!=null)surface.resumeRendering();
   // Unlocking resumes the displayed page. Only a real chapter entry checks bubble expiry.
-  warmUpcoming();if(revisions!=null){revisions.enter();revisions.apply();}showRemoteProgress();}
- public ReaderSurface.Frame adjacent(int dir){if(busy||surface.frame==null)return null;ReaderSurface.Frame f=surface.frame;int p=f.pageIndex+dir;if(p>=0&&p<f.layout.pages.size())return new ReaderSurface.Frame(f.id,f.title,index,directory.length(),f.layout,p);int target=index+dir;if(target<0||target>=directory.length())return null;ReaderPaginator l=layouts.get(target);JSONObject data=chapters.get(target);if(l==null||data==null||!comments.ready(data,l))return null;return new ReaderSurface.Frame(data.optString("id"),data.optString("title"),target,directory.length(),l,dir>0?0:l.pages.size()-1);}
+  if(!busy&&chapter!=null){prepare(index+1);prepare(index-1);}warmUpcoming();if(revisions!=null){revisions.enter();revisions.apply();}showRemoteProgress();}
+ public ReaderSurface.Frame adjacent(int dir){if(busy||surface.frame==null)return null;ReaderSurface.Frame f=surface.frame;int p=f.pageIndex+dir;if(p>=0&&p<f.layout.pages.size())return new ReaderSurface.Frame(f.id,f.title,index,directory.length(),f.layout,p);int target=index+dir;if(target<0||target>=directory.length())return null;ReaderPaginator l=layouts.get(target);JSONObject data=chapters.get(target);if(l==null||data==null||!chapterId(target).equals(data.optString("id")))return null;
+  ParagraphSnapshot selected=comments.prepared(data);
+  if(!comments.ready(data,l,selected))return null;
+  return new ReaderSurface.Frame(data.optString("id"),data.optString("title"),target,directory.length(),l,dir>0?0:l.pages.size()-1,selected);}
  public void commit(ReaderSurface.Frame frame){
   boolean changedChapter=index!=frame.chapterIndex;
-  if(changedChapter&&!comments.ready(chapters.get(frame.chapterIndex),frame.layout)){
+  if(frame.chapterIndex<0||frame.chapterIndex>=directory.length()||!frame.id.equals(chapterId(frame.chapterIndex)))return;
+  JSONObject body=chapters.get(frame.chapterIndex);
+  if(body==null||!frame.id.equals(body.optString("id"))||layouts.get(frame.chapterIndex)!=frame.layout)return;
+  // The gesture owns the chosen snapshot. Expiry during settlement cannot undo its choice.
+  ParagraphSnapshot selected=frame.selected!=null?frame.selected:comments.prepared(body);
+  if(changedChapter&&!comments.ready(body,frame.layout,selected)){
    open(frame.chapterIndex,frame.chapterIndex>index?0:Integer.MAX_VALUE);return;
   }
-  pendingChapter=null;loadToken++;layoutJob++;cancelLoadingNotice();index=frame.chapterIndex;chapter=chapters.get(index);anchor=frame.offset();if(changedChapter)comments.enter(chapter,comments.prepared(chapter));if(bookPages!=null&&frame.chapterIndex<bookPages.counts.length)bookPages.record(frame.id,frame.layout);displayFrame(frame,true);save();prepareNeighbors(changedChapter);}
+  pendingChapter=null;loadToken++;layoutJob++;cancelLoadingNotice();index=frame.chapterIndex;chapter=chapters.get(index);anchor=frame.offset();if(changedChapter)comments.enter(chapter,selected);if(bookPages!=null&&frame.chapterIndex<bookPages.counts.length)bookPages.record(frame.id,frame.layout);displayFrame(frame,true);save();prepareNeighbors(changedChapter);}
  public void needChapter(int dir){if(busy||directory==null)return;int target=index+dir;if(target>=directory.length()&&dir>0){checkForNewChapter();return;}if(target<0){message("已经是第一页",null);handler.postDelayed(()->clearMessage(),1600);return;}open(target,dir>0?0:Integer.MAX_VALUE);}
- void applyDirectory(JSONArray data){String current=chapter==null?"":chapter.optString("id");int found=-1;for(int i=0;i<data.length();i++)if(current.equals(data.optJSONObject(i).optString("id"))){found=i;break;}if(found<0)throw new IllegalStateException("新目录中未找到当前章节，请稍后重试");bookPages=null;pageIndexKey="";pageIndexToken++;directory=data;index=found;revision++;chapters.clear();layouts.clear();chapters.put(index,chapter);ReaderSurface.Frame f=surface.frame;if(f!=null){layouts.put(index,f.layout);surface.setFrame(new ReaderSurface.Frame(f.id,f.title,index,data.length(),f.layout,f.pageIndex));}startBookPages();save();prepareNeighbors();}
+ void applyDirectory(JSONArray data){recent.clear();String current=chapter==null?"":chapter.optString("id");int found=-1;for(int i=0;i<data.length();i++)if(current.equals(data.optJSONObject(i).optString("id"))){found=i;break;}if(found<0)throw new IllegalStateException("新目录中未找到当前章节，请稍后重试");bookPages=null;pageIndexKey="";pageIndexToken++;directory=data;index=found;revision++;chapters.clear();layouts.clear();chapters.put(index,chapter);ReaderSurface.Frame f=surface.frame;if(f!=null){layouts.put(index,f.layout);surface.setFrame(new ReaderSurface.Frame(f.id,f.title,index,data.length(),f.layout,f.pageIndex));}startBookPages();save();prepareNeighbors();}
  void checkForNewChapter(){if(refreshingDirectory||chapter==null||surface.frame==null)return;refreshingDirectory=true;final int token=loadToken,page=surface.frame.pageIndex;final String current=chapter.optString("id");message("正在检查新章节…",null);NovelApi.async(()->directorySource.fetch(bookId,true),(data,error)->{refreshingDirectory=false;if(destroyed||token!=loadToken||chapter==null||!current.equals(chapter.optString("id"))||surface.frame==null||surface.frame.pageIndex!=page){if(!destroyed&&!busy&&notice!=null&&"正在检查新章节…".contentEquals(notice.getText()))clearMessage();return;}if(error!=null){message("检查新章节失败："+error,()->checkForNewChapter());return;}try{applyDirectory(data);}catch(Exception e){message(e.getMessage(),()->checkForNewChapter());return;}if(index+1<directory.length()){open(index+1,0);}else{message("已是最新章节，暂无更新",null);handler.postDelayed(()->{if(!destroyed&&token==loadToken&&retry==null)clearMessage();},2200);}});}
 
  public void center(){if(!panelKind.isEmpty()){closePanel();return;}if(menuVisible)hideOverlays();else showMenu();}
  String savedChapter="";int savedOffset=-1;
- void save(){if(chapter==null||surface.frame==null||busy)return;String current=chapter.optString("id");if(current.equals(savedChapter)&&anchor==savedOffset)return;savedChapter=current;savedOffset=anchor;library.progress(bookId,chapter.optString("id"),anchor,index,directory.length(),chapter.optString("title"));}
+ void save(){if(chapter==null||surface.frame==null||busy)return;String current=chapter.optString("id");if(current.equals(savedChapter)&&anchor==savedOffset)return;savedChapter=current;savedOffset=anchor;library.progress(bookId,chapter.optString("id"),revisions.savedOffset(chapter,anchor),index,directory.length(),chapter.optString("title"));}
  TextView label(String value){TextView t=text(this,value,13,muted());t.setGravity(Gravity.CENTER_VERTICAL);return t;}
  OfflinePanel downloads;
  Book shelfBook;TextView shelfAction;boolean addingToShelf;
@@ -427,5 +518,5 @@ public final class ReaderActivity extends Activity implements ReaderSurface.Host
  void catalog(boolean bookmarks){catalog(bookmarks,false);}
  void catalog(boolean bookmarks,boolean fromStart){if(directory==null){loadDirectory();return;}beginPanel("catalog",name);if(!bookmarks){LinearLayout head=(LinearLayout)panel.getChildAt(0);TextView sort=item(settings.catalogDescending?"正序":"倒序",()->{settings.catalogDescending=!settings.catalogDescending;settings.save();catalog(false,true);});sort.setContentDescription(settings.catalogDescending?"切换为正序排列章节":"切换为倒序排列章节");head.addView(sort,1);}LinearLayout tabs=row(this);tabs.addView(item("目录 · "+directory.length(),()->catalog(false)),new LinearLayout.LayoutParams(0,d(44),1));tabs.addView(item("书签",()->catalog(true)),new LinearLayout.LayoutParams(0,d(44),1));tabs.addView(item("刷新",()->{message("正在刷新目录…",null);NovelApi.async(()->directorySource.fetch(bookId,true),(data,error)->{if(destroyed)return;if(error!=null)message(error,()->catalog(bookmarks));else{try{applyDirectory(data);clearMessage();catalog(bookmarks);}catch(Exception e){message(e.getMessage(),()->catalog(bookmarks));}}});}));panel.addView(tabs);List<JSONObject> marks=library.bookmarks(bookId);ListView list=new ListView(this);list.setDividerHeight(d(1));list.setAdapter(new BaseAdapter(){public int getCount(){return bookmarks?marks.size():directory.length();}public Object getItem(int p){return bookmarks?marks.get(p):directory.optJSONObject(catalogIndex(p));}public long getItemId(int p){return p;}public View getView(int p,View convert,ViewGroup parent){JSONObject entry=(JSONObject)getItem(p);TextView t=text(ReaderActivity.this,entry.optString("title"),14,settings.night&&!bookmarks&&catalogIndex(p)==index?accent():ink());t.setPadding(d(6),d(17),d(6),d(17));if(!bookmarks&&catalogIndex(p)==index)t.setBackground(bg(ReaderActivity.this,settings.night?0xff354033:SOFT,8));return t;}});list.setOnItemClickListener((p,v,n,id)->{if(bookmarks){JSONObject mark=marks.get(n);for(int i=0;i<directory.length();i++)if(chapterId(i).equals(mark.optString("chapter"))){open(i,mark.optInt("offset"));break;}}else open(catalogIndex(n),0);});list.setOnItemLongClickListener((parent,v,n,id)->{if(!bookmarks)return false;JSONObject mark=marks.get(n);new AlertDialog.Builder(this).setMessage("移除此书签？").setPositiveButton("移除",(dialog,which)->{library.toggleBookmark(bookId,mark.optString("chapter"),mark.optInt("offset"),mark.optString("title"));catalog(true);}).setNegativeButton("取消",null).show();return true;});panel.addView(list,new LinearLayout.LayoutParams(-1,0,1));if(bookmarks&&marks.isEmpty())panel.addView(text(this,"还没有书签，可从顶部“更多”添加。",13,muted()));FrameLayout.LayoutParams size=new FrameLayout.LayoutParams(-1,(int)(height*.74),Gravity.BOTTOM);overlay.addView(panel,size);if(!bookmarks)list.setSelection(fromStart?0:catalogIndex(index));}
  public void onBackPressed(){if(comments!=null&&comments.back())return;if(!panelKind.isEmpty())closePanel();else if(menuVisible)hideOverlays();else super.onBackPressed();}
- protected void onPause(){rememberTail();if(revisions!=null)revisions.pause();cancelLoadingNotice();if(bodyPreview!=null){bodyPreview.dismiss();bodyPreview=null;}closeFontPicker();readingKeys.clear();foreground=false;stopEntryDirectoryRefresh();if(comments!=null)comments.pause();if(prefetcher!=null)prefetcher.cancel();surface.suspendRendering();save();SyncEngine.listeners.remove(remoteChanged);SyncEngine.activeBook="";LibrarySync.acceptDeferred(library.getWritableDatabase(),bookId);SyncEngine.schedule(this,0);super.onPause();}protected void onSaveInstanceState(Bundle state){if(chapter!=null){state.putInt("index",index);state.putInt("offset",anchor);}super.onSaveInstanceState(state);}protected void onDestroy(){destroyed=true;if(revisions!=null)revisions.close();if(missingDialog!=null)missingDialog.dismiss();if(surface!=null)surface.images.close();stopEntryDirectoryRefresh();directoryWorker.shutdownNow();loadToken++;if(comments!=null)comments.close();if(prefetcher!=null)prefetcher.close();typesetter.shutdownNow();handler.removeCallbacksAndMessages(null);super.onDestroy();}
+ protected void onPause(){rememberTail();if(revisions!=null)revisions.pause();neighborGeneration++;cancelLoadingNotice();if(bodyPreview!=null){bodyPreview.dismiss();bodyPreview=null;}closeFontPicker();readingKeys.clear();foreground=false;stopEntryDirectoryRefresh();if(comments!=null)comments.pause();if(prefetcher!=null)prefetcher.cancel();surface.suspendRendering();save();SyncEngine.listeners.remove(remoteChanged);SyncEngine.activeBook="";LibrarySync.acceptDeferred(library.getWritableDatabase(),bookId);SyncEngine.schedule(this,0);super.onPause();}protected void onSaveInstanceState(Bundle state){if(chapter!=null){state.putString("chapter",chapter.optString("id"));state.putInt("index",index);state.putInt("offset",revisions.savedOffset(chapter,anchor));}super.onSaveInstanceState(state);}protected void onDestroy(){destroyed=true;if(revisions!=null)revisions.close();if(missingDialog!=null)missingDialog.dismiss();if(surface!=null)surface.images.close();stopEntryDirectoryRefresh();directoryWorker.shutdownNow();loadToken++;if(comments!=null)comments.close();if(prefetcher!=null)prefetcher.close();entryWorker.shutdownNow();neighborGeneration++;neighborTypesetter.shutdownNow();typesetter.shutdownNow();handler.removeCallbacksAndMessages(null);super.onDestroy();}
 }

@@ -183,6 +183,7 @@ final class ChapterRevisions {
     for(JSONObject chapter:reader.chapters.values())if(chapter!=null&&id.equals(chapter.optString("id"))){loaded=true;break;}
     if(!loaded)return;
    }
+   if(manual)requested.add(id);
    waiting.put(id,fresh);
    apply();
   });
@@ -230,6 +231,29 @@ final class ChapterRevisions {
   }
   return Math.min(at,Math.max(0,after.length()-1));
  }
+ // The on-screen edition is immutable until the reader leaves it or asks for a refresh.
+ JSONObject deferred;
+ final Set<String> requested=new HashSet<>();
+ int savedOffset(JSONObject shown,int logical){
+  if(deferred==null||!deferred.optString("id").equals(shown.optString("id")))return logical;
+  return translate(shown.optString("text"),deferred.optString("text"),displayOffset(shown,logical));
+ }
+ void leaveIfNeeded(){
+  if(deferred==null||reader.chapter==null)return;
+  String id=deferred.optString("id");
+  if(id.equals(reader.chapter.optString("id"))){
+   if(ReaderActivity.sameEdition(reader.chapter,deferred))deferred=null;
+   return;
+  }
+  for(int pos:new ArrayList<>(reader.chapters.keySet())){
+   JSONObject old=reader.chapters.get(pos);
+   if(old!=null&&id.equals(old.optString("id"))){
+    reader.layouts.remove(pos);reader.chapters.remove(pos);
+   }
+  }
+  reader.comments.forget(id);
+  deferred=null;
+ }
  final Runnable retryApply=this::apply;
  void apply(){
   ReaderActivity a=reader;
@@ -240,6 +264,7 @@ final class ChapterRevisions {
   }
   for(String id:new ArrayList<>(waiting.keySet())){
    JSONObject fresh=waiting.remove(id);
+   boolean explicit=requested.remove(id);
    for(int pos:new ArrayList<>(a.chapters.keySet())){
     JSONObject prev=a.chapters.get(pos);
     if(prev==null||!id.equals(prev.optString("id")))continue;
@@ -247,16 +272,26 @@ final class ChapterRevisions {
     boolean sameLayout=sameText&&prev.optString("title").equals(fresh.optString("title"))
         &&prev.optString("images").equals(fresh.optString("images"));
     if(sameLayout&&prev.optString("item_version").equals(fresh.optString("item_version")))continue;
-    if(sameLayout&&pos==a.index){
+    if(sameLayout&&pos==a.index&&prev.optString("item_version").isEmpty()
+        &&(a.comments.current==null||a.comments.current.matches(fresh))&&!a.comments.mappingStale){
      a.chapter=fresh;a.chapters.put(pos,fresh);
-     if(a.comments.current!=null&&!a.comments.current.matches(fresh))a.comments.snapshots.remove(id);
+     if(a.settings.comments)a.comments.session.remember(fresh,a.comments.current);
      continue;
     }
-    a.comments.snapshots.remove(id);
+    if(pos==a.index&&!explicit){
+     deferred=fresh;
+     a.comments.mappingStale=true;
+     a.comments.stopWarm();
+     a.comments.forget(id);
+     continue;
+    }
+    a.neighborGeneration++;
+    a.comments.forget(id);
     a.bookPages=null;a.pageIndexKey="";a.pageIndexToken++;
     if(pos!=a.index){
      a.chapters.put(pos,fresh);a.layouts.remove(pos);a.prepare(pos);a.surface.warmPages();
     }else{
+     deferred=null;
      a.comments.pause();
      a.layoutEntry(pos,a.anchor,fresh,true,null);
      if(!waiting.isEmpty())a.handler.postDelayed(retryApply,300);

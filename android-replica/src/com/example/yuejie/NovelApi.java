@@ -17,7 +17,8 @@ final class NovelApi {
  static final Handler MAIN=new Handler(Looper.getMainLooper());
  interface Work<T>{T run()throws Exception;}
  interface Result<T>{void done(T value,String error);}
- static <T> void async(Work<T> w,Result<T> cb){IO.execute(()->{try{T v=w.run();MAIN.post(()->cb.done(v,null));}catch(Exception e){Log.w("ReadingDogApi","request failed",e);String m=e.getMessage();MAIN.post(()->cb.done(null,m==null?"请求失败，请重试":m));}});}
+ static <T> void async(Work<T> w,Result<T> cb){async(IO,w,cb);}
+ static <T> void async(Executor executor,Work<T> w,Result<T> cb){executor.execute(()->{try{T v=w.run();MAIN.post(()->cb.done(v,null));}catch(Exception e){Log.w("ReadingDogApi","request failed",e);String m=e.getMessage();MAIN.post(()->cb.done(null,m==null?"请求失败，请重试":m));}});}
  static final class EmptyResponse extends IOException{EmptyResponse(){super("服务返回空响应，请重试");}}
  interface Transport{String request(String url,Map<String,String> headers,JSONObject body)throws Exception;}
  interface ChapterFetcher{JSONObject fetch(String book,String chapter)throws Exception;}
@@ -49,9 +50,27 @@ final class NovelApi {
    JSONObject body=new JSONObject().put("book",book).put("directory",directory);JSONArray out=BackendClient.request(context,"/api/v1/books/"+book+"/page-metadata",body).getJSONArray("items");return out;
  }
  static boolean metadataCovers(JSONArray metadata,JSONArray directory){if(metadata==null||directory==null)return false;Set<String> ids=new HashSet<>();for(int i=0;i<metadata.length();i++)ids.add(metadata.optJSONObject(i).optString("id"));for(int i=0;i<directory.length();i++)if(!ids.contains(directory.optJSONObject(i).optString("id")))return false;return true;}
- synchronized JSONObject chapter(String book,String chapter)throws Exception{return chapter(book,chapter,false);}
+ JSONObject chapter(String book,String chapter)throws Exception{return chapter(book,chapter,false);}
  JSONObject chapter(String book,String chapter,boolean force)throws Exception{return chapter(book,chapter,force,false);}
- synchronized JSONObject chapter(String book,String chapter,boolean force,boolean entry)throws Exception{
+ // The reader and its prefetcher share this instance. Serialize only the same chapter,
+ // including forced refreshes, and recheck disk after the earlier writer finishes.
+ private static final class ChapterLock { int users; }
+ private final Map<String,ChapterLock> loading=new HashMap<>();
+ JSONObject chapter(String book,String chapter,boolean force,boolean entry)throws Exception{
+   String key=book+":"+chapter;
+   ChapterLock lock;
+   synchronized(loading){
+    lock=loading.get(key);
+    if(lock==null){lock=new ChapterLock();loading.put(key,lock);}
+    lock.users++;
+   }
+   try{
+    synchronized(lock){return loadChapter(book,chapter,force,entry);}
+   }finally{
+    synchronized(loading){if(--lock.users==0)loading.remove(key);}
+   }
+ }
+ private JSONObject loadChapter(String book,String chapter,boolean force,boolean entry)throws Exception{
    id(book);id(chapter);JSONObject cached=store.chapter(book,chapter);if(!force&&cached!=null&&!BodyImages.needsUpgrade(cached))return cached;
    JSONObject result=fetchChapter(book,chapter,entry);
    if(entry&&result.optBoolean("paragraph_mapping")&&!result.optString("item_version").isEmpty())

@@ -2,7 +2,9 @@ package com.example.yuejie;
 import android.content.*;import android.graphics.*;import android.view.*;import android.widget.Scroller;import java.text.*;import java.util.*;
 /** Three native page views rotate on commit. Only composition changes during a gesture. */
 final class ReaderSurface extends ViewGroup {
- static final class Frame {final String id,title;final int chapterIndex,pageIndex,totalChapters;final ReaderPaginator layout;Frame(String id,String title,int index,int total,ReaderPaginator layout,int page){this.id=id;this.title=title;chapterIndex=index;totalChapters=total;this.layout=layout;pageIndex=page;}int offset(){return layout.anchorForPage(pageIndex);}}
+ static final class Frame {final String id,title;final int chapterIndex,pageIndex,totalChapters;final ReaderPaginator layout;final ParagraphSnapshot selected;
+ Frame(String id,String title,int index,int total,ReaderPaginator layout,int page){this(id,title,index,total,layout,page,null);}
+ Frame(String id,String title,int index,int total,ReaderPaginator layout,int page,ParagraphSnapshot selected){this.selected=selected;this.id=id;this.title=title;chapterIndex=index;totalChapters=total;this.layout=layout;pageIndex=page;}int offset(){return layout.anchorForPage(pageIndex);}}
  interface Host {Frame adjacent(int direction);void commit(Frame f);void needChapter(int direction);void center();void sized(int width,int height);int battery();default boolean charging(){return false;}Map<Integer,Long> commentCounts(String chapter);void paragraph(int start);default void image(BodyImages.Image image){}default boolean canTurn(){return true;}default void idle(){}default String bookProgress(Frame f){return "全书页码计算中";}}
  final ReaderImages images;boolean pendingImageVisuals,pageCommitInProgress;
  boolean stableDisplay(){return settings.einkStable;}

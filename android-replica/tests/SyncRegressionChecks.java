@@ -95,7 +95,9 @@ public final class SyncRegressionChecks extends Instrumentation {
   ui(()->check(reader.canTurn()&&reader.chapter.optString("text").equals(original),"old body stays readable while refresh waits"));
   release.countDown();
   r.worker.submit(()->{}).get(5,TimeUnit.SECONDS);waitForIdleSync();ready();
-  check(reader.chapter.optString("text").equals(prefix+unique),"live body replaced after network response");
+  check(reader.chapter.optString("text").equals(original)&&r.deferred!=null,"automatic revision preserves visible edition");
+  ui(()->reader.open(0,15,true));ready();
+  check(reader.chapter.optString("text").equals(prefix+unique),"reentry presents verified revision");
   check(new OfflineStore(l,BOOK).saved.contains("991")&&OfflineStore.read(db,BOOK,"991").getString("item_version").equals("v2"),"offline stays offline");
   check(ChapterRevisions.displayOffset(reader.chapter,15)==15+prefix.length(),"insertions keep local position");
   check(reader.anchor==15&&l.progress(BOOK).getInt("offset")==15&&op.equals(DatabaseUtils.stringForQuery(db,"SELECT op FROM sync_state WHERE kind='progress' AND book=?",new String[]{BOOK})),"refresh does not change progress or sync operation");
@@ -119,7 +121,11 @@ public final class SyncRegressionChecks extends Instrumentation {
   };
   ui(()->{r.lastCheck=-10000;r.mismatch("991");});
   r.worker.submit(()->{}).get(4,TimeUnit.SECONDS);waitForIdleSync();ready();
-  check(reader.chapter.optString("item_version").equals("v3")&&reader.anchor==15,"mapping mismatch updates active copy without a progress edit");
+  check(reader.chapter.optString("item_version").equals("v2")&&reader.anchor==15&&reader.comments.mappingStale,
+      "mapping mismatch freezes current edition and disables stale clicks");
+  check(r.savedOffset(reader.chapter,28)==30,"a later user turn maps into the new edition");
+  ui(()->reader.open(0,15,true));ready();
+  check(reader.chapter.optString("item_version").equals("v3")&&reader.anchor==15,"reentry uses latest version without editing progress");
   check(ChapterRevisions.translate("旧正文","短",500)==0&&ChapterRevisions.translate("旧正文","新正文",-2)==-2,"shortened text and title anchors");
   r.remote=(path,body)->{throw new java.io.IOException("offline");};
   ui(()->r.check(true,true));r.worker.submit(()->{}).get(3,TimeUnit.SECONDS);

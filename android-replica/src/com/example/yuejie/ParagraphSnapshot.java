@@ -20,6 +20,10 @@ final class ParagraphSnapshot {
  boolean fresh(JSONObject body){return BubbleWindow.fresh(updated,System.currentTimeMillis())&&matches(body);}
  boolean matches(JSONObject body){return body!=null&&(body.optString("item_version").isEmpty()||body.optString("item_version").equals(metadata.optString("item_version")))&&metadata.optString("id").equals(body.optString("id"))&&metadata.optString("text").equals(body.optString("text"));}
  static ParagraphSnapshot cached(ParagraphCommentApi api,String book,JSONObject body){
+  ParagraphSnapshot value=fromDisk(api,book,body);
+  return value!=null&&value.fresh(body)?value:null;
+ }
+ static ParagraphSnapshot fromDisk(ParagraphCommentApi api,String book,JSONObject body){
   if(body==null)return null;String id=body.optString("id");
   CommentStore.Entry mapping=api.cache.get(ParagraphCommentApi.key("mapping",book,id,"","",""));
   if(mapping==null||!mapping.value.optString("text").equals(body.optString("text")))return null;
@@ -27,6 +31,6 @@ final class ParagraphSnapshot {
   CommentStore.Entry stats=api.cache.get(ParagraphCommentApi.key("stats",book,id,version,"",""));
   if(stats==null)return null;
   ParagraphSnapshot value=new ParagraphSnapshot(mapping.value,stats.value,stats.updated);
-  return value.fresh(body)?value:null;
+  return value.matches(body)?value:null;
  }
 }
