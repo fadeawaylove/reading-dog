@@ -166,7 +166,12 @@ final class ParagraphCommentApi {
  // Stream only native, independently verified routes until the whole resolution is stable.
  // The UI never needs to retract a moved route when a native thread wins.
  void stream(String book,String chapter,String version,int offset,int budget,Output output)throws Exception{
-  long deadline=System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(Math.max(0,Math.min(4750,budget)));
+  stream(book,chapter,version,offset,budget,false,output);
+ }
+ // v0.56 sends an absolute budget. A new client instead limits silence between verified batches.
+ void stream(String book,String chapter,String version,int offset,int millis,boolean sliding,Output output)throws Exception{
+  long interval=TimeUnit.MILLISECONDS.toNanos(Math.max(0,Math.min(sliding?15000:4750,millis)));
+  long deadline=System.nanoTime()+interval;
   JSONObject mapping=metadata(book,chapter);
   if(!version.equals(mapping.optString("item_version")))throw new IOException("正文版本已更新");
   int sent=0;
@@ -185,11 +190,13 @@ final class ParagraphCommentApi {
       output.send(result);
       if(!partial)return;
       sent=result.counts().length();
+      if(sliding)deadline=System.nanoTime()+interval;
      }
     }
    }
    // Batch worker notifications to keep rendering and thread resolution bounded.
-   long next=Math.min(deadline,System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(input.verifying()?350:160));
+   int delay=input.verifying()?350:references.checking(book,chapter,version)?160:1000;
+   long next=Math.min(deadline,System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(delay));
    synchronized(changes){
     long left;
     while((left=next-System.nanoTime())>0){

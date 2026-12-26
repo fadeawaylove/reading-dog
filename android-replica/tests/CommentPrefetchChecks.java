@@ -63,11 +63,10 @@ public final class CommentPrefetchChecks extends Instrumentation {
    until(()->draw.get()>0,"first chapter draw");
    ReaderSurface.Frame page=reader.surface.frame;int pos=reader.anchor;String op=version();
    if(!returned.await(8,TimeUnit.SECONDS))throw new AssertionError("missing stats request");
-   if(delay<5000)until(()->bubble.get()>0,"bubble draw");
-   else SystemClock.sleep(250);
+   until(()->bubble.get()>0,"bubble draw");
    ui(()->reader.surface.getViewTreeObserver().removeOnDrawListener(listener));
    ok(requests.get()==1&&page==reader.surface.frame&&pos==reader.anchor&&op.equals(version())
-     &&(delay<5000?comments.counts.size()==80:comments.counts.isEmpty()),
+     &&comments.counts.size()==80,
      "cold ms delay="+delay+" body="+received+" draw="+draw+" bubbles="+bubble+" unchanged frame & progress");
   }
  }
@@ -207,15 +206,16 @@ public final class CommentPrefetchChecks extends Instrumentation {
   ok(reader.index==0&&elapsed<3000&&comments.counts.isEmpty()&&reader.surface.frame.layout.reserved,
     "backwards entry displays text before timeout without stale bubbles");
   int anchor=reader.anchor;String op=version();ReaderSurface.Frame before=reader.surface.frame;
-  until(()->comments.attempt==null,"timeout after first draw");
-  ok(SystemClock.elapsedRealtime()-start>=4800&&comments.counts.isEmpty(),"five second deadline applies to counts alone");
-  slow.countDown();comments.worker.submit(()->{}).get(5,TimeUnit.SECONDS);waitForIdleSync();
-  ok(comments.counts.isEmpty()&&reader.surface.frame==before&&reader.anchor==anchor&&op.equals(version()),"late response cannot change current frame or progress");
+  SystemClock.sleep(5300);
+  ok(comments.attempt!=null&&comments.counts.isEmpty(),"five seconds never ends a healthy load");
+  slow.countDown();until(()->comments.counts.size()==80,"late complete response");
+  ok(reader.surface.frame==before&&reader.anchor==anchor&&op.equals(version()),"late response preserves frame and progress");
   ui(()->{callActivityOnPause(reader);callActivityOnResume(reader);});ready();
-  ok(requests.get()==2&&comments.counts.isEmpty()&&reader.surface.frame==before&&reader.anchor==anchor,"unlock does not retry a timed-out chapter");
+  ok(requests.get()==2&&comments.counts.size()==80&&reader.surface.frame==before&&reader.anchor==anchor,"unlock reuses late confirmed counts");
   ui(()->reader.open(0,0));ready();
-  ok(requests.get()==2&&comments.counts.isEmpty(),"session remembers deliberate no-bubble entry");
-  ui(()->{comments.session.clear();reader.open(0,0);});ready();
+  ok(requests.get()==2&&comments.counts.size()==80,"session remembers late completion");
+  comments.api.cache.getWritableDatabase().delete("cache","k=?",new String[]{key});
+  ui(()->{comments.session.clear();comments.snapshots.clear();reader.open(0,0);});ready();
   until(()->comments.counts.size()==80,"real reentry confirmed");
   ok(requests.get()==3&&comments.counts.size()==80,"real reentry requests missing snapshot");
   ui(()->reader.open(0,0));ready();
@@ -242,11 +242,11 @@ public final class CommentPrefetchChecks extends Instrumentation {
   AtomicInteger streams=new AtomicInteger();
   comments.api.remote=new ParagraphCommentApi.Remote(){
    public Object call(String method,JSONObject request)throws Exception{return remote(method,request);}
-   public void stream(JSONObject request,java.util.function.BooleanSupplier active,java.util.function.Consumer<JSONObject> receive)throws Exception{
+   public void stream(JSONObject request,BackendClient.BubbleCall active,java.util.function.Consumer<JSONObject> receive)throws Exception{
     int round=streams.incrementAndGet();
     receive.accept(new JSONObject().put("counts",statistics).put("verifying",true));
     receive.accept(new JSONObject().put("counts",new JSONObject().put("0",80)).put("partial",true));
-    if(round==2)return; // disconnected after a valid first batch
+    if(round==2||round>=4&&round<=6)return; // transient EOF, then a persistent outage
     release.await(7,TimeUnit.SECONDS);
     receive.accept(new JSONObject().put("counts",statistics));
    }
@@ -259,46 +259,69 @@ public final class CommentPrefetchChecks extends Instrumentation {
   CountDownLatch clicked=new CountDownLatch(1);
   comments.worker.enqueue(CommentExecutor.USER,()->true,clicked::countDown);
   ok(clicked.await(1,TimeUnit.SECONDS)&&release.getCount()==1,"foreground details do not wait for stream completion");
+  SystemClock.sleep(5300);
+  ok(comments.counts.size()==1&&streams.get()==1&&comments.attempt!=null,"still reading with an incomplete batch after five seconds");
+  ui(()->reader.surface.dragging=true);
   release.countDown();
   until(()->comments.counts.size()==80,"complete batch");
+  ok(reader.surface.pendingVisuals&&reader.surface.pages[1].counts.size()==1,"late batch stays invisible during gesture");
+  ui(()->{reader.surface.dragging=false;reader.surface.flushVisuals();});
   ok(streams.get()==1&&!comments.current.partial&&comments.api.cache.get(key)!=null,"one stream commits only complete result");
   ok(layout==reader.surface.frame.layout&&reader.anchor==anchor&&op.equals(version()),"incremental overlay keeps pages and synchronized progress");
   comments.api.cache.getWritableDatabase().delete("cache","k=?",new String[]{key});
   ui(()->{comments.session.clear();comments.snapshots.clear();reader.open(0,0);});ready();
+  until(()->streams.get()==3&&comments.attempt==null&&comments.current!=null&&!comments.current.partial,"retry without reentry");
+  ok(comments.counts.size()==80&&comments.api.cache.get(key)!=null,"truncated stream resumes and saves complete result");
+  comments.api.cache.getWritableDatabase().delete("cache","k=?",new String[]{key});
+  ui(()->{comments.session.clear();comments.snapshots.clear();reader.open(0,0);});ready();
   until(()->comments.attempt==null&&comments.current!=null&&comments.current.partial,"truncated stream");
+  ok(streams.get()==6,"persistent failure stops after two retries");
   ok(comments.counts.size()==1&&comments.api.cache.get(key)==null,"EOF preserves only the verified UI subset");
   ui(()->{comments.online=()->false;reader.open(0,0);});ready();
-  ok(streams.get()==2&&comments.counts.size()==1&&reader.surface.frame.layout.reserved,"offline revisit retains partial layout");
+  ok(streams.get()==6&&comments.counts.size()==1&&reader.surface.frame.layout.reserved,"offline revisit retains partial layout");
   ui(()->{comments.online=()->true;reader.open(0,0);});ready();
   until(()->comments.current!=null&&!comments.current.partial,"next entry resumes");
-  ok(streams.get()==3&&comments.counts.size()==80,"next entry completes an interrupted stream");
+  ok(streams.get()==7&&comments.counts.size()==80,"next entry completes an interrupted stream");
   comments.api.remote=this::remote;
  }
  void slowPrefetch()throws Exception{
   CountDownLatch heldStats=new CountDownLatch(1),started=new CountDownLatch(1);
+  CountDownLatch oldStarted=new CountDownLatch(1),oldRelease=new CountDownLatch(1),oldDone=new CountDownLatch(1);
   AtomicInteger requests=new AtomicInteger();
   comments.api.cache.getWritableDatabase().execSQL("DELETE FROM cache WHERE k LIKE 'stats-v3:%'");
   comments.api.cache.put(ParagraphCommentApi.key("mapping",BOOK,NEXT,"","",""),nextBody);
+  comments.api.cache.put(ParagraphCommentApi.key("mapping",BOOK,CHAPTER,"","",""),body);
   comments.api.remote=(method,request)->{
+   if("comments/confirmed".equals(method)&&CHAPTER.equals(request.optString("chapter"))){
+    oldStarted.countDown();oldRelease.await(10,TimeUnit.SECONDS);oldDone.countDown();return statistics;
+   }
    if(!"comments/confirmed".equals(method)||!NEXT.equals(request.optString("chapter")))throw new IOException(method);
    requests.incrementAndGet();started.countDown();heldStats.await(9,TimeUnit.SECONDS);
    return new JSONObject().put("0",13);
   };
   ui(()->{
    reader.settings.commentPrefetch=false;
+   comments.forget(CHAPTER);comments.forget(NEXT);reader.open(0,0);
+  });ready();
+  ok(oldStarted.await(3,TimeUnit.SECONDS),"slow active chapter started");
+  ui(()->{
    comments.forget(NEXT);
    comments.window.entered();
    reader.chapters.put(1,nextBody);
    ReaderSurface.Frame f=reader.surface.frame;
    reader.commit(new ReaderSurface.Frame(CHAPTER,"一",0,2,f.layout,f.layout.pages.size()-1));
   });
-  ok(started.await(3,TimeUnit.SECONDS),"slow prefetch started at the last page");
+  ok(started.await(3,TimeUnit.SECONDS)&&oldDone.getCount()==1&&comments.attempt!=null&&comments.ahead!=null,
+     "next chapter starts at the last page while current stream is still active");
   ui(()->reader.needChapter(1));ready();
   ReaderSurface.Frame page=reader.surface.frame;
   ok(page.id.equals(NEXT)&&page.layout.reserved&&comments.counts.isEmpty()&&heldStats.getCount()==1,
      "turn joins pending prefetch without waiting for counts");
   ui(()->reader.commit(reader.adjacent(1)));
   ReaderSurface.Frame turned=reader.surface.frame;int anchor=reader.anchor;String op=version();
+  oldRelease.countDown();oldDone.await(2,TimeUnit.SECONDS);waitForIdleSync();
+  ok(comments.counts.isEmpty()&&comments.api.cache.get(ParagraphCommentApi.key("stats",BOOK,CHAPTER,"v1","",""))==null,
+     "cancelled previous chapter cannot write to cache or change the new screen");
   heldStats.countDown();
   until(()->comments.current!=null,"joined prefetch after another page turn");
   ok(requests.get()==1&&comments.counts.size()==1&&comments.counts.get(0)==13L

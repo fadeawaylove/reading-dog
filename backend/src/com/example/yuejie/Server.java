@@ -146,7 +146,9 @@ public final class Server {
           x.getResponseHeaders().set("Cache-Control","no-store");
           x.sendResponseHeaders(200,0);
           try(OutputStream out=x.getResponseBody()){
-            comments.stream(book,chapter,version,body.optInt("offset"),body.optInt("budget_ms",4750),stats->{
+            boolean sliding=body.has("idle_ms");
+            int limit=sliding?body.getInt("idle_ms"):body.optInt("budget_ms",4750);
+            comments.stream(book,chapter,version,body.optInt("offset"),limit,sliding,stats->{
               JSONObject record=stats.response(true).put("version",version).put("chapter",chapter);
               out.write((record.toString()+"\n").getBytes(java.nio.charset.StandardCharsets.UTF_8));
               out.flush();

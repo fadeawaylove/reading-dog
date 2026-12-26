@@ -22,8 +22,8 @@ final class BackendClient {
       con.setReadTimeout(2000);
     }
     if(path.equals("/api/v1/comments/stats")||path.equals("/api/v1/comments/confirmed")||path.equals("/api/v1/comments/metadata")){
-      con.setConnectTimeout((int)BubbleWindow.TIMEOUT);
-      con.setReadTimeout((int)BubbleWindow.TIMEOUT);
+      con.setConnectTimeout(5000);
+      con.setReadTimeout(BubbleWindow.IDLE_MS);
     }
     try{
       if(body!=null){con.setRequestMethod("POST");con.setDoOutput(true);con.setRequestProperty("Content-Type","application/json; charset=utf-8");try(OutputStream out=con.getOutputStream()){out.write(ProtocolCrypto.utf(body.toString()));}}
@@ -32,12 +32,24 @@ final class BackendClient {
       JSONObject result=new JSONObject(new String(bytes,"UTF-8"));if(status!=200)throw new IOException(result.optString("error","服务暂不可用，请重试"));return result;
     }finally{con.disconnect();}
   }
-  static void bubbles(Context c,JSONObject body,java.util.function.BooleanSupplier active,
+  static final class BubbleCall implements java.util.function.BooleanSupplier{
+    volatile boolean cancelled;
+    volatile HttpURLConnection connection;
+    public boolean getAsBoolean(){return !cancelled;}
+    void cancel(){
+      cancelled=true;
+      HttpURLConnection current=connection;
+      if(current!=null)NovelApi.IO.execute(current::disconnect);
+    }
+  }
+  static void bubbles(Context c,JSONObject body,BubbleCall active,
       java.util.function.Consumer<JSONObject> receive)throws Exception{
     HttpURLConnection con=open(c,ORIGIN+"/api/v1/comments/confirmed");
-    int budget=body.getInt("budget_ms");
-    con.setConnectTimeout(budget);con.setReadTimeout(budget);
+    con.setConnectTimeout(5000);
+    con.setReadTimeout(BubbleWindow.IDLE_MS+3000);
+    active.connection=con;
     try{
+      if(!active.getAsBoolean())return;
       con.setRequestMethod("POST");con.setDoOutput(true);
       con.setRequestProperty("Content-Type","application/json; charset=utf-8");
       con.setRequestProperty("Accept-Encoding","identity");
@@ -59,7 +71,7 @@ final class BackendClient {
           if(!record.optBoolean("partial"))return;
         }
       }
-    }finally{con.disconnect();}
+    }finally{active.connection=null;con.disconnect();}
   }
   static JSONObject get(Context c,String path)throws Exception{return request(c,path,null);}
 }

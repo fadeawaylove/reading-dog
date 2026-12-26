@@ -39,7 +39,7 @@ final class ParagraphComments {
  // The UI owns attempts. A turn into the prefetched chapter joins the same request.
  java.util.function.BooleanSupplier online;
  final BubbleWindow window=new BubbleWindow();
- Attempt attempt;
+ Attempt attempt,ahead;
  ParagraphSnapshot current;
  interface Ready { void accept(ParagraphSnapshot result,boolean reserve); }
  final class Attempt {
@@ -47,8 +47,10 @@ final class ParagraphComments {
   final JSONObject body;
   int offset;
   ParagraphSnapshot latest;
-  final long start=android.os.SystemClock.elapsedRealtime();
-  volatile boolean done;
+  final BackendClient.BubbleCall call=new BackendClient.BubbleCall();
+  int failures;
+  // Kept across retries so even a body without its own version cannot mix mappings.
+  JSONObject mapping;
   Ready entry;
   boolean fetching,reading;
   // Local data can narrow the slots. Once a network request is needed, release the text immediately.
@@ -57,49 +59,61 @@ final class ParagraphComments {
    Ready callback=entry;entry=null;reading=true;
    callback.accept(latest,true);
   }
-  final Runnable timeout=()->finish(null);
+  final Runnable retry=this::fetch;
   Attempt(JSONObject body,Ready entry){this.body=body;id=body.optString("id");this.entry=entry;}
-  boolean live(){return !closed&&!done&&BubbleWindow.inTime(start,android.os.SystemClock.elapsedRealtime());}
+  boolean live(){return !closed&&call.getAsBoolean();}
   void start(){
-   attempt=this;
-   a.handler.postDelayed(timeout,BubbleWindow.TIMEOUT);
+   if(entry==null)ahead=this;else attempt=this;
    NovelApi.IO.execute(()->{
     try{
      ParagraphSnapshot saved=ParagraphSnapshot.cached(api,a.bookId,body);
      if(saved!=null||!online.getAsBoolean()){a.handler.post(()->finish(saved));return;}
      a.handler.post(this::fetch);
-    }catch(Exception e){a.handler.post(timeout);}
+    }catch(Exception e){a.handler.post(()->finish(null));}
    });
   }
   void fetch(){
    if(!live())return;
    fetching=true;releaseText();
+   ParagraphSnapshot prior=latest;
    streams.execute(()->{
     if(!live())return;
     try{
-     JSONObject meta=api.metadata(a.bookId,id,this::live);
+     if(!online.getAsBoolean()){a.handler.post(this::interrupted);return;}
+     if(mapping==null)mapping=api.metadata(a.bookId,id,this::live);
      if(!live())return;
-     if(!id.equals(meta.optString("id"))||!body.optString("text").equals(meta.optString("text"))||
-         !body.optString("item_version").isEmpty()&&!body.optString("item_version").equals(meta.optString("item_version"))){
-      a.handler.post(timeout);return;
+     if(!id.equals(mapping.optString("id"))||!body.optString("text").equals(mapping.optString("text"))||
+         !body.optString("item_version").isEmpty()&&!body.optString("item_version").equals(mapping.optString("item_version"))||
+         prior!=null&&!prior.metadata.optString("item_version").equals(mapping.optString("item_version"))){
+      a.handler.post(()->finish(null));return;
      }
-     int budget=(int)(BubbleWindow.TIMEOUT-(android.os.SystemClock.elapsedRealtime()-start));
-     if(budget<=0)return;
-     api.streamStats(a.bookId,meta,offset,budget,this::live,value->a.handler.post(()->{
-      if(!live()||attempt!=this||!value.matches(body))return;
-      if(latest!=null&&!value.counts.keySet().containsAll(latest.counts.keySet()))return;
+     api.streamStats(a.bookId,mapping,offset,call,prior,value->a.handler.post(()->{
+      if(!live()||!value.matches(body))return;
       latest=value;
       if(!value.partial)finish(value);
       else if(reading)deliver(body,value);
      }));
-     // A truncated stream may leave a visible subset, never a complete disk entry.
-     a.handler.post(timeout);
-    }catch(Exception e){a.handler.post(timeout);}
+     // Main-thread FIFO: a final batch cancels the call before this EOF notification.
+     a.handler.post(this::interrupted);
+    }catch(java.io.IOException e){
+     if(versionProblem(e))a.handler.post(()->finish(null));
+     else a.handler.post(this::interrupted);
+    }catch(Exception e){a.handler.post(()->finish(null));}
    });
   }
-  void cancel(){done=true;a.handler.removeCallbacks(timeout);if(attempt==this)attempt=null;}
+  void interrupted(){
+   if(!live())return;
+   int delay=BubbleWindow.retryDelay(++failures);
+   if(delay==0||!a.foreground||!a.settings.comments)finish(null);
+   else a.handler.postDelayed(retry,delay);
+  }
+  void cancel(){
+   call.cancel();a.handler.removeCallbacks(retry);
+   if(attempt==this)attempt=null;
+   if(ahead==this)ahead=null;
+  }
   void finish(ParagraphSnapshot value){
-   if(done||attempt!=this)return;
+   if(call.cancelled||attempt!=this&&ahead!=this)return;
    if(!live())value=null;
    cancel();
    if(value!=null&&!value.fresh(body))value=null;
@@ -145,9 +159,20 @@ final class ParagraphComments {
  }
  void forget(String id){
   if(attempt!=null&&attempt.id.equals(id))attempt.cancel();
+  if(ahead!=null&&ahead.id.equals(id))ahead.cancel();
   session.forget(id);snapshots.remove(id);
  }
  void beforeEntry(JSONObject body,int offset,Ready entry){
+  if(ahead!=null){
+   if(a.settings.comments&&ReaderActivity.sameEdition(body,ahead.body)){
+    if(attempt!=null)attempt.cancel();
+    attempt=ahead;ahead=null;
+    attempt.entry=entry;
+    if(attempt.fetching)attempt.releaseText();
+    return;
+   }
+   ahead.cancel();
+  }
   ReadingSession.Decision shown=a.settings.comments?session.find(body):null;
   if(shown!=null&&shown.bubbles!=null&&shown.bubbles.partial){
    if(attempt!=null)attempt.cancel();
@@ -210,7 +235,7 @@ final class ParagraphComments {
   if(!frame.id.equals(chapterId))return;
   JSONObject next=a.chapters.get(a.index+1);
   String id=a.chapterId(a.index+1);
-  if(next==null||!id.equals(next.optString("id"))||attempt!=null||!window.beginPrefetch(id,frame.pageIndex,frame.layout.pages.size()))return;
+  if(next==null||!id.equals(next.optString("id"))||ahead!=null||!window.beginPrefetch(id,frame.pageIndex,frame.layout.pages.size()))return;
   if(session.find(next)==null&&prepared(next)==null)new Attempt(next,null).start();
  }
  void install(ParagraphSnapshot value){
@@ -218,7 +243,8 @@ final class ParagraphComments {
   if(current!=null){metadataChanged(current.metadata);stats=current.stats;counts.putAll(current.counts);}
  }
  void enter(JSONObject data,ParagraphSnapshot value,boolean reserve){
-  if(attempt!=null&&!(reserve&&attempt.reading&&ReaderActivity.sameEdition(data,attempt.body)))attempt.cancel();
+  if(ahead!=null)ahead.cancel();
+  if(attempt!=null&&!(a.settings.comments&&reserve&&attempt.reading&&ReaderActivity.sameEdition(data,attempt.body)))attempt.cancel();
   window.entered();stopWarm();dismiss();
   chapterId=data.optString("id");mappingStale=false;
   install(a.settings.comments&&value!=null&&value.matches(data)?value:null);
@@ -295,6 +321,6 @@ final class ParagraphComments {
  void closeImage(){if(imageLayer!=null&&layer!=null)layer.removeView(imageLayer);imageLayer=null;}
  boolean back(){if(imageLayer!=null){closeImage();return true;}if(layer!=null){dismiss();return true;}return false;}
  void dismiss(){panelGeneration++;nearbyGeneration++;nearbyWindow="";pageEpoch++;loading=false;panelPages.clear();cache().prune();closeImage();if(layer!=null)a.root.removeView(layer);layer=null;panel=null;rows=null;footer=null;status=null;emptyState=null;commentList=null;adapter=null;displayed.clear();}
- void pause(){stopWarm();if(attempt!=null)attempt.finish(null);dismiss();worker.getQueue().clear();}
+ void pause(){stopWarm();if(ahead!=null)ahead.cancel();if(attempt!=null)attempt.finish(null);dismiss();worker.getQueue().clear();}
  void close(){closed=true;pause();worker.shutdownNow();streams.shutdownNow();unregisterNetwork();}
 }

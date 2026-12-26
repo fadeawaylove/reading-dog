@@ -49,7 +49,10 @@ public final class BackendRecoveryChecks {
    int id=request.getJSONObject("business_param").getInt("para_index");
    boolean probe=request.getInt("count")==2;
    if(!probe)full.incrementAndGet();
-   if(id==2&&!gate.await(4,TimeUnit.SECONDS))throw new AssertionError("no early result");
+   if(id==2){
+    if(!gate.await(4,TimeUnit.SECONDS))throw new AssertionError("no early result");
+    Thread.sleep(5400);
+   }
    String text=id==1?"甲":id==2&&!probe?"乙":"旧文";
    JSONObject common=new JSONObject().put("group_id","777").put("content",new JSONObject())
        .put("user_info",new JSONObject().put("base_info",new JSONObject()));
@@ -63,13 +66,27 @@ public final class BackendRecoveryChecks {
   api.cache.put(ParagraphCommentApi.key("mapping","123","777","","",""),mapping);
   api.cache.put(ParagraphCommentApi.key("stats","123","777","v1","",""),new JSONObject().put("1",9).put("2",9).put("3",9));
   List<ParagraphCommentApi.Stats> batches=new ArrayList<>();
-  api.stream("123","777","v1",0,2800,batch->{batches.add(batch);gate.countDown();});
+  long start=System.nanoTime();
+  api.stream("123","777","v1",0,15000,true,batch->{batches.add(batch);gate.countDown();});
+  ok(System.nanoTime()-start>TimeUnit.SECONDS.toNanos(5),"new stream remains open past five seconds");
   ok(batches.size()==2&&batches.get(0).status().equals("PARTIAL")&&batches.get(0).counts().similar(new JSONObject().put("1",9)),
       "independent native quote reaches the client before slow verification");
   ok(!batches.get(1).verifying()&&batches.get(1).status().equals("HIT")&&batches.get(1).counts().similar(new JSONObject().put("1",9).put("2",9)),
       "full fallback accepts newly proven thread and rejects obsolete quote");
   ok(full.get()==2&&api.cache.get(ParagraphCommentApi.key("page","123","777","v1","1",""))==null,
       "probe is not the normal first page");
+  // Each successful partial advances the idle deadline. Reuse the fixture, without upstream calls.
+  AtomicInteger emitted=new AtomicInteger();
+  String k=ParagraphCommentApi.key("reference","123","777","v1","2","");
+  api.cache.put(k,new JSONObject().put("count",9).put("retry",true));
+  api.stream("123","777","v1",0,450,true,batch->{
+   if(emitted.incrementAndGet()==1){
+    try{Thread.sleep(510);}catch(InterruptedException e){throw new java.io.IOException(e);}
+    api.cache.put(k,new JSONObject().put("count",9).put("dest","2").put("visible",9));
+    api.signalStats();
+   }
+  });
+  ok(emitted.get()==2,"verified delivery renews the silence deadline");
   api.comments("123","777","v1","1","","甲");
   ok(full.get()==3,"click fetches a real first page");
  }

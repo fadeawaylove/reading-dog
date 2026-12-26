@@ -12,8 +12,9 @@ public final class BubbleWindowChecks {
   check(!BubbleWindow.fresh(now,now+300000),"expires at five minutes");
   check(!BubbleWindow.fresh(now,now-1),"clock rollback");
   check(!BubbleWindow.fresh(0,now),"missing timestamp");
-  check(BubbleWindow.inTime(now,now+4999),"within deadline");
-  check(!BubbleWindow.inTime(now,now+5000),"deadline cannot be extended");
+  check(BubbleWindow.IDLE_MS>5000,"allow a quiet period beyond five seconds");
+  check(BubbleWindow.retryDelay(1)>0&&BubbleWindow.retryDelay(2)>BubbleWindow.retryDelay(1)
+      &&BubbleWindow.retryDelay(3)==0,"two retries with increasing delay");
   String tail=BubbleWindow.tailPosition("old",4820,11,12);
   check(!BubbleWindow.resumeNext(tail,"old",4820,7,8),"no new chapter yet");
   check(BubbleWindow.resumeNext(tail,"old",4820,7,9),"continue at yesterday's last page with a new chapter");

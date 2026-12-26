@@ -4,7 +4,7 @@ import android.content.*;import org.json.*;import java.io.*;
 final class ParagraphCommentApi {
  interface Remote{
   Object call(String method,JSONObject body)throws Exception;
-  default void stream(JSONObject body,java.util.function.BooleanSupplier active,
+  default void stream(JSONObject body,BackendClient.BubbleCall active,
      java.util.function.Consumer<JSONObject> receive)throws Exception{
    receive.accept((JSONObject)call("comments/confirmed",body));
   }
@@ -15,7 +15,7 @@ final class ParagraphCommentApi {
    String path="/api/v1/comments/"+(method.startsWith("comments/")?method.substring(9):method);
    return BackendClient.request(context,path,body);
   }
-  public void stream(JSONObject body,java.util.function.BooleanSupplier active,
+  public void stream(JSONObject body,BackendClient.BubbleCall active,
       java.util.function.Consumer<JSONObject> receive)throws Exception{
    BackendClient.bubbles(context,body,active,receive);
   }
@@ -53,18 +53,24 @@ final class ParagraphCommentApi {
   if(active.getAsBoolean()&&!(wrapped&&(response.optBoolean("verifying")||response.optBoolean("partial"))))cache.put(key("stats",book,chapter,version,"",""),counts);
   return new Stats(counts,wrapped&&response.optBoolean("verifying"));
  }
- void streamStats(String book,JSONObject meta,int offset,int budget,java.util.function.BooleanSupplier active,
+ void streamStats(String book,JSONObject meta,int offset,BackendClient.BubbleCall active,ParagraphSnapshot previous,
      java.util.function.Consumer<ParagraphSnapshot> receive)throws Exception{
   String chapter=meta.getString("id"),version=meta.getString("item_version");
   JSONObject request=new JSONObject().put("book",book).put("chapter",chapter).put("version",version)
-      .put("stream",true).put("include_verification",true).put("offset",offset).put("budget_ms",Math.max(1,budget));
+      .put("stream",true).put("include_verification",true).put("offset",offset).put("idle_ms",BubbleWindow.IDLE_MS);
+  // Reconnection may replay a smaller prefix. Never drop an already displayed slot
+  // or write a regressed result to the complete cache.
+  java.util.Set<Integer> shown=new java.util.HashSet<>();
+  if(previous!=null)shown.addAll(previous.counts.keySet());
   remote.stream(request,active,response->{
    if(!active.getAsBoolean()||response.optBoolean("verifying"))return;
    JSONObject counts=response.has("counts")?response.optJSONObject("counts"):response;
    if(counts==null)return;
    boolean partial=response.optBoolean("partial");
    ParagraphSnapshot next=new ParagraphSnapshot(meta,counts,System.currentTimeMillis(),partial);
-   if(!active.getAsBoolean())return;
+   if(!active.getAsBoolean()||!next.counts.keySet().containsAll(shown))return;
+   if(partial&&shown.size()==next.counts.size())return;
+   shown.addAll(next.counts.keySet());
    if(!partial)try{cache.put(key("stats",book,chapter,version,"",""),counts);}
    catch(Exception ignored){/* A disk error must not hide an already verified screen. */}
    receive.accept(next);
