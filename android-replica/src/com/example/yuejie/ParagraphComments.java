@@ -13,14 +13,27 @@ final class ParagraphComments {
       ?(ReadingSession)retained:new ReadingSession(a.bookId);online=()->SyncEngine.online(a);api=new ParagraphCommentApi(a,a.library);pages=new CommentPages(api,worker);registerNetwork();}
  volatile int nearbyGeneration;String nearbyWindow="";
  android.net.ConnectivityManager network;android.net.ConnectivityManager.NetworkCallback networkCallback;
+ // UI thread only. Connectivity events cannot refresh completed chapters or bypass an API backoff.
+ void wakeWaiting(){
+  if(closed||!a.foreground||!a.settings.comments)return;
+  if(attempt!=null&&attempt.waitingForNetwork)attempt.fetch();
+ }
  void networkRecovered(){if(closed||!a.foreground)return;
-  // Wake only an already scheduled retry. A finished chapter must never start polling.
-  if(attempt!=null&&attempt.waitingForNetwork&&online.getAsBoolean()){
-   a.handler.removeCallbacks(attempt.retry);
-   attempt.fetch();
-  }
+  wakeWaiting();
   if(a.revisions!=null)a.revisions.check(false,false);cache().resetFailures();if(layer!=null){pageFailed=false;for(String requested:new ArrayList<>(panelPages.keySet())){CommentStore.Entry entry=cache().cached(scope(),requested);if(entry==null||entry.stale){retryPage(requested);return;}}if(displayed.isEmpty())load(false);else ensureAhead();}else nearby();}
- void registerNetwork(){try{network=(android.net.ConnectivityManager)a.getSystemService(android.content.Context.CONNECTIVITY_SERVICE);networkCallback=new android.net.ConnectivityManager.NetworkCallback(){public void onAvailable(android.net.Network n){NovelApi.MAIN.post(()->networkRecovered());}};network.registerDefaultNetworkCallback(networkCallback);}catch(Exception ignored){}}
+ void registerNetwork(){
+  try{
+   network=a.getSystemService(android.net.ConnectivityManager.class);
+   networkCallback=new android.net.ConnectivityManager.NetworkCallback(){
+    public void onAvailable(android.net.Network n){NovelApi.MAIN.post(ParagraphComments.this::networkRecovered);}
+    // The default route can still be unavailable when onAvailable arrives.
+    public void onCapabilitiesChanged(android.net.Network n,android.net.NetworkCapabilities caps){
+     NovelApi.MAIN.post(ParagraphComments.this::wakeWaiting);
+    }
+   };
+   network.registerDefaultNetworkCallback(networkCallback);
+  }catch(Exception ignored){}
+ }
  void unregisterNetwork(){try{if(network!=null&&networkCallback!=null)network.unregisterNetworkCallback(networkCallback);}catch(Exception ignored){}}
  void contentPrefetchChanged(){nearbyGeneration++;nearbyWindow="";stopWarm();cache().prune();warmUpcoming();if(a.settings.commentPrefetch){if(layer!=null)ensureAhead();else nearby();}}
  boolean mappingStale;
@@ -72,28 +85,31 @@ final class ParagraphComments {
    if(entry==null&&!reading)ahead=this;
    else if(!a.foreground){suspended=this;return;}
    else attempt=this;
-   // The first connectivity snapshot on startup can precede Android's default network.
-   // Use the existing bounded retries without holding the text or changing its layout later.
-   boolean opening=entry!=null&&a.chapter==null;
    NovelApi.IO.execute(()->{
     try{
      ParagraphSnapshot saved=ParagraphSnapshot.cached(api,a.bookId,body);
-     boolean unavailable=saved==null&&!online.getAsBoolean();
-     boolean allowStartupRetry=unavailable&&opening&&android.provider.Settings.Global.getInt(
-         a.getContentResolver(),android.provider.Settings.Global.AIRPLANE_MODE_ON,0)==0;
-     if(saved!=null||unavailable&&!allowStartupRetry&&!reading){a.handler.post(()->finish(saved));return;}
+     if(saved!=null){a.handler.post(()->finish(saved));return;}
      a.handler.post(this::fetch);
     }catch(Exception e){a.handler.post(()->finish(null));}
    });
   }
+  // UI thread only. Arm the wait before another network callback can run.
+  // Only an opening or displayed chapter waits. Drop speculative prefetch when offline.
+  boolean waitForNetwork(){
+   if(online.getAsBoolean())return false;
+   if(attempt==this)waitingForNetwork=true;
+   else finish(null);
+   return true;
+  }
   void fetch(){
    if(!live())return;
-   waitingForNetwork=false;fetching=true;releaseText();
+   fetching=true;releaseText();
+   if(waitForNetwork())return;
+   waitingForNetwork=false;
    ParagraphSnapshot prior=latest;
    streams.execute(()->{
     if(!live())return;
     try{
-     if(!online.getAsBoolean()){a.handler.post(()->{waitingForNetwork=true;interrupted();});return;}
      if(mapping==null)mapping=api.metadata(a.bookId,id,this::live);
      if(!live())return;
      if(!id.equals(mapping.optString("id"))||!body.optString("text").equals(mapping.optString("text"))||
@@ -117,9 +133,16 @@ final class ParagraphComments {
   }
   void interrupted(){
    if(!live())return;
+   if(!a.foreground||!a.settings.comments){finish(null);return;}
+   if(waitForNetwork())return;
    int delay=BubbleWindow.retryDelay(++failures);
-   if(delay==0||!a.foreground||!a.settings.comments)finish(null);
+   if(delay==0)finish(null);
    else a.handler.postDelayed(retry,delay);
+  }
+  void leave(){
+   // A cancelled load with empty slots is not a completed, empty chapter.
+   if(reading&&latest==null)session.forget(id);
+   cancel();
   }
   void cancel(){
    call.cancel();a.handler.removeCallbacks(retry);
@@ -179,9 +202,15 @@ final class ParagraphComments {
  }
  void beforeEntry(JSONObject body,int offset,Ready entry){
   suspended=null;
+  if(attempt!=null&&a.settings.comments&&ReaderActivity.sameEdition(body,attempt.body)){
+   attempt.entry=entry;
+   if(attempt.fetching)attempt.releaseText();
+   wakeWaiting();
+   return;
+  }
+  if(attempt!=null)attempt.leave();
   if(ahead!=null){
    if(a.settings.comments&&ReaderActivity.sameEdition(body,ahead.body)){
-    if(attempt!=null)attempt.cancel();
     attempt=ahead;ahead=null;
     attempt.entry=entry;
     if(attempt.fetching)attempt.releaseText();
@@ -191,11 +220,9 @@ final class ParagraphComments {
   }
   ReadingSession.Decision shown=a.settings.comments?session.find(body):null;
   if(shown!=null&&shown.bubbles!=null&&shown.bubbles.partial){
-   if(attempt!=null)attempt.cancel();
    Attempt retry=new Attempt(body,entry);retry.offset=offset;retry.latest=shown.bubbles;retry.start();return;
   }
   if(shown!=null){
-   if(attempt!=null)attempt.cancel();
    if(session.canRestore(body)){
     NovelApi.async(a.entryWorker,()->{
      session.restore(body,api);
@@ -204,16 +231,6 @@ final class ParagraphComments {
     },(value,error)->entry.accept(value,shown.reserved));
    }else entry.accept(shown.bubbles,shown.reserved);
    return;
-  }
-  String id=body.optString("id");
-  if(attempt!=null){
-   if(a.settings.comments&&attempt.id.equals(id)&&attempt.body.optString("text").equals(body.optString("text"))
-        &&attempt.body.optString("item_version").equals(body.optString("item_version"))){
-    attempt.entry=entry;
-    if(attempt.fetching)attempt.releaseText();
-    return;
-   }
-   attempt.cancel();
   }
   ParagraphSnapshot saved=prepared(body);
   if(!a.settings.comments||saved!=null){entry.accept(saved,false);return;}
@@ -260,7 +277,7 @@ final class ParagraphComments {
  }
  void enter(JSONObject data,ParagraphSnapshot value,boolean reserve){
   if(ahead!=null)ahead.cancel();
-  if(attempt!=null&&!(a.settings.comments&&reserve&&attempt.reading&&ReaderActivity.sameEdition(data,attempt.body)))attempt.cancel();
+  if(attempt!=null&&!(a.settings.comments&&reserve&&attempt.reading&&ReaderActivity.sameEdition(data,attempt.body)))attempt.leave();
   window.entered();stopWarm();dismiss();
   chapterId=data.optString("id");mappingStale=false;
   install(a.settings.comments&&value!=null&&value.matches(data)?value:null);

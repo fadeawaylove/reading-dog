@@ -235,6 +235,42 @@ public final class CommentPrefetchChecks extends Instrumentation {
   local.trim(0);local.restore(changed,comments.api);
   ok(local.find(changed)==null,"disk recovery requires exact original text");
  }
+ void networkWait()throws Exception{
+  String key=ParagraphCommentApi.key("stats",BOOK,CHAPTER,"v1","","");
+  comments.api.cache.getWritableDatabase().delete("cache","k=?",new String[]{key});
+  AtomicBoolean connected=new AtomicBoolean(false);
+  AtomicInteger calls=new AtomicInteger();
+  comments.api.remote=(method,request)->{
+   if(!"comments/confirmed".equals(method))return remote(method,request);
+   if(calls.incrementAndGet()<=2)throw new IOException("online failure");
+   return statistics;
+  };
+  ui(()->{comments.online=connected::get;comments.forget(CHAPTER);reader.open(0,0);});ready();
+  ReaderSurface.Frame frame=reader.surface.frame;int anchor=reader.anchor;String op=version();
+  SystemClock.sleep(5200);
+  ui(()->comments.networkRecovered());
+  ok(comments.attempt!=null&&comments.attempt.waitingForNetwork&&comments.attempt.failures==0
+     &&frame.layout.reserved&&comments.counts.isEmpty()&&calls.get()==0,"offline wait survives old limit without requests or retries");
+  ui(()->{connected.set(true);comments.networkRecovered();comments.networkRecovered();});
+  until(()->comments.attempt!=null&&comments.attempt.failures==1,"first online failure");
+  ui(()->{comments.networkRecovered();comments.wakeWaiting();});
+  ok(calls.get()==1,"network callbacks never bypass API backoff");
+  until(()->comments.attempt==null&&comments.counts.size()==80,"two online retries after long wait");
+  ui(()->comments.networkRecovered());
+  ok(calls.get()==3&&comments.counts.get(0)==80&&frame==reader.surface.frame&&reader.anchor==anchor&&op.equals(version()),
+      "two retries preserved, no reload, no page replacement or progress write");
+  comments.api.cache.getWritableDatabase().delete("cache","k=?",new String[]{key});
+  ui(()->{connected.set(false);comments.forget(CHAPTER);reader.open(0,0);});ready();
+  ParagraphComments.Attempt old=comments.attempt;
+  ui(()->reader.open(1,0));ready();
+  ok(old!=null&&!old.live()&&reader.index==1&&comments.session.find(body)==null,"leaving cancels the wait without caching a false empty chapter");
+  ui(()->{connected.set(true);comments.networkRecovered();});
+  ok(calls.get()==3,"reconnection cannot load the abandoned chapter");
+  ui(()->reader.open(0,0));ready();
+  until(()->comments.counts.size()==80,"revisited waiting chapter");
+  ok(calls.get()==4&&reader.index==0,"reentry starts one new load");
+  comments.api.remote=this::remote;
+ }
  void interruptedEntry()throws Exception{
   String key=ParagraphCommentApi.key("stats",BOOK,CHAPTER,"v1","","");
   comments.api.cache.getWritableDatabase().delete("cache","k=?",new String[]{key});
@@ -426,5 +462,5 @@ public final class CommentPrefetchChecks extends Instrumentation {
   }finally{live.set(false);if(NetworkWork.readingRequests.get()>0)NetworkWork.readingRequests.decrementAndGet();queue.shutdownNow();api.cache.close();store.close();}
  }
  void cleanup(){try{for(CountDownLatch latch:held.values())latch.countDown();if(reader!=null)ui(()->reader.finish());if(library!=null){SQLiteDatabase db=library.getWritableDatabase();db.beginTransaction();try{for(String table:new String[]{"books","progress","directories","chapters","bookmarks","library_updates","sync_state","sync_outbox","sync_deferred"})db.delete(table,(table.equals("books")?"id":"book")+"=?",new String[]{BOOK});db.setTransactionSuccessful();}finally{db.endTransaction();}library.close();}SyncEngine.activeBook="";}catch(Exception ignored){}}
- public void onStart(){SyncEngine engine=SyncEngine.get(getTargetContext());SyncEngine.Remote original=engine.remote;engine.remote=(path,body)->{if(path.endsWith("time"))return new JSONObject().put("server_time",System.currentTimeMillis());JSONArray ack=new JSONArray();for(int i=0;i<body.getJSONArray("operations").length();i++)ack.put(body.getJSONArray("operations").getJSONObject(i).getString("id"));return new JSONObject().put("ack",ack).put("changes",new JSONArray()).put("cursor",0).put("more",false);};Throwable failure=null;try{if(!Build.MODEL.contains("sdk"))throw new AssertionError("isolated emulator only");setup();if(measure)coldTrials();else{chapterBubbles();interruptedEntry();progressive();int anchor=reader.anchor;String op=version();pageAhead();shortList();staleOffline();lateAndVersion();revalidate();nearby();ok(reader.anchor==anchor&&op.equals(version()),"all comment caching leaves chapter/character anchor and synchronized progress untouched");queueAndFailure();imageSlots();slowPrefetch();cacheLimit();}}catch(Throwable e){failure=e;}finally{cleanup();engine.remote=original;}Bundle b=new Bundle();b.putString("stream",failure==null?"PASS "+checks+" comment prefetch checks":"FAIL "+android.util.Log.getStackTraceString(failure));finish(failure==null?0:1,b);}
+ public void onStart(){SyncEngine engine=SyncEngine.get(getTargetContext());SyncEngine.Remote original=engine.remote;engine.remote=(path,body)->{if(path.endsWith("time"))return new JSONObject().put("server_time",System.currentTimeMillis());JSONArray ack=new JSONArray();for(int i=0;i<body.getJSONArray("operations").length();i++)ack.put(body.getJSONArray("operations").getJSONObject(i).getString("id"));return new JSONObject().put("ack",ack).put("changes",new JSONArray()).put("cursor",0).put("more",false);};Throwable failure=null;try{if(!Build.MODEL.contains("sdk"))throw new AssertionError("isolated emulator only");setup();if(measure)coldTrials();else{chapterBubbles();interruptedEntry();networkWait();progressive();int anchor=reader.anchor;String op=version();pageAhead();shortList();staleOffline();lateAndVersion();revalidate();nearby();ok(reader.anchor==anchor&&op.equals(version()),"all comment caching leaves chapter/character anchor and synchronized progress untouched");queueAndFailure();imageSlots();slowPrefetch();cacheLimit();}}catch(Throwable e){failure=e;}finally{cleanup();engine.remote=original;}Bundle b=new Bundle();b.putString("stream",failure==null?"PASS "+checks+" comment prefetch checks":"FAIL "+android.util.Log.getStackTraceString(failure));finish(failure==null?0:1,b);}
 }

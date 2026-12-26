@@ -14,6 +14,7 @@ public final class ColdOpenChecks extends Instrumentation {
  volatile long start,body,first,counts,complete;
  volatile int firstSize;
  boolean delayedNetwork;
+ static final int NETWORK_DELAY_MS=10_000;
  int shelfOffset=-1;
  ReaderSurface.Frame page;
  int anchor;
@@ -25,14 +26,14 @@ public final class ColdOpenChecks extends Instrumentation {
   ReaderActivity reader=(ReaderActivity)activity;
   // Simulate an initially absent default network without changing the device network.
   if(delayedNetwork){
-   reader.comments.online=()->first!=0&&elapsed()-first>=1250;
+   reader.comments.online=()->first!=0&&elapsed()-first>=NETWORK_DELAY_MS;
    reader.surface.postDelayed(new Runnable(){
     public void run(){
      if(reader.isFinishing()||reader.destroyed)return;
-     if(first==0||elapsed()-first<1250)reader.surface.postDelayed(this,50);
+     if(first==0||elapsed()-first<NETWORK_DELAY_MS)reader.surface.postDelayed(this,50);
      else reader.comments.networkRecovered();
     }
-   },1250);
+   },NETWORK_DELAY_MS);
   }
   ReaderActivity.ChapterSource source=reader.source;
   reader.source=new ReaderActivity.ChapterSource(){
@@ -98,7 +99,7 @@ public final class ColdOpenChecks extends Instrumentation {
     reader=(ReaderActivity)startActivitySync(open);
    }
    // A final batch may confirm the exact same visible set and require no new draw.
-   for(int i=0;i<480&&complete==0;i++){
+   for(int i=0;i<480+(delayedNetwork?NETWORK_DELAY_MS/25:0)&&complete==0;i++){
     if(loaded.await(25,TimeUnit.MILLISECONDS))break;
     if(counts!=0)runOnMainSync(()->{
      if(complete==0&&reader.comments.current!=null&&!reader.comments.current.partial)complete=elapsed();
@@ -125,7 +126,7 @@ public final class ColdOpenChecks extends Instrumentation {
     labels.add(count);
    }
    timings+=" firstSize="+firstSize+" complete="+complete+" page="+labels+" p63="+reader.comments.current.stats.optLong("62");
-   if(delayedNetwork&&counts-first<1250)throw new AssertionError("bubble before simulated network");
+   if(delayedNetwork&&counts-first<NETWORK_DELAY_MS)throw new AssertionError("bubble before simulated network");
    if(complete==0||reader.comments.current.partial)throw new AssertionError("incomplete "+timings+" matched="+reader.comments.counts.size());
    ParagraphSnapshot saved=ParagraphSnapshot.cached(reader.comments.api,BOOK,reader.chapter);
    if(saved==null||!saved.counts.equals(reader.comments.counts))throw new AssertionError("incomplete disk cache");
