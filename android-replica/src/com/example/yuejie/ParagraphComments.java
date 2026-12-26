@@ -13,7 +13,13 @@ final class ParagraphComments {
       ?(ReadingSession)retained:new ReadingSession(a.bookId);online=()->SyncEngine.online(a);api=new ParagraphCommentApi(a,a.library);pages=new CommentPages(api,worker);registerNetwork();}
  volatile int nearbyGeneration;String nearbyWindow="";
  android.net.ConnectivityManager network;android.net.ConnectivityManager.NetworkCallback networkCallback;
- void networkRecovered(){if(closed||!a.foreground)return;if(a.revisions!=null)a.revisions.check(false,false);cache().resetFailures();if(layer!=null){pageFailed=false;for(String requested:new ArrayList<>(panelPages.keySet())){CommentStore.Entry entry=cache().cached(scope(),requested);if(entry==null||entry.stale){retryPage(requested);return;}}if(displayed.isEmpty())load(false);else ensureAhead();}else nearby();}
+ void networkRecovered(){if(closed||!a.foreground)return;
+  // Wake only an already scheduled retry. A finished chapter must never start polling.
+  if(attempt!=null&&attempt.waitingForNetwork&&online.getAsBoolean()){
+   a.handler.removeCallbacks(attempt.retry);
+   attempt.fetch();
+  }
+  if(a.revisions!=null)a.revisions.check(false,false);cache().resetFailures();if(layer!=null){pageFailed=false;for(String requested:new ArrayList<>(panelPages.keySet())){CommentStore.Entry entry=cache().cached(scope(),requested);if(entry==null||entry.stale){retryPage(requested);return;}}if(displayed.isEmpty())load(false);else ensureAhead();}else nearby();}
  void registerNetwork(){try{network=(android.net.ConnectivityManager)a.getSystemService(android.content.Context.CONNECTIVITY_SERVICE);networkCallback=new android.net.ConnectivityManager.NetworkCallback(){public void onAvailable(android.net.Network n){NovelApi.MAIN.post(()->networkRecovered());}};network.registerDefaultNetworkCallback(networkCallback);}catch(Exception ignored){}}
  void unregisterNetwork(){try{if(network!=null&&networkCallback!=null)network.unregisterNetworkCallback(networkCallback);}catch(Exception ignored){}}
  void contentPrefetchChanged(){nearbyGeneration++;nearbyWindow="";stopWarm();cache().prune();warmUpcoming();if(a.settings.commentPrefetch){if(layer!=null)ensureAhead();else nearby();}}
@@ -39,7 +45,7 @@ final class ParagraphComments {
  // The UI owns attempts. A turn into the prefetched chapter joins the same request.
  java.util.function.BooleanSupplier online;
  final BubbleWindow window=new BubbleWindow();
- Attempt attempt,ahead;
+ Attempt attempt,ahead,suspended;
  ParagraphSnapshot current;
  interface Ready { void accept(ParagraphSnapshot result,boolean reserve); }
  final class Attempt {
@@ -52,7 +58,7 @@ final class ParagraphComments {
   // Kept across retries so even a body without its own version cannot mix mappings.
   JSONObject mapping;
   Ready entry;
-  boolean fetching,reading;
+  boolean fetching,reading,waitingForNetwork;
   // Local data can narrow the slots. Once a network request is needed, release the text immediately.
   void releaseText(){
    if(entry==null)return;
@@ -63,23 +69,31 @@ final class ParagraphComments {
   Attempt(JSONObject body,Ready entry){this.body=body;id=body.optString("id");this.entry=entry;}
   boolean live(){return !closed&&call.getAsBoolean();}
   void start(){
-   if(entry==null)ahead=this;else attempt=this;
+   if(entry==null&&!reading)ahead=this;
+   else if(!a.foreground){suspended=this;return;}
+   else attempt=this;
+   // The first connectivity snapshot on startup can precede Android's default network.
+   // Use the existing bounded retries without holding the text or changing its layout later.
+   boolean opening=entry!=null&&a.chapter==null;
    NovelApi.IO.execute(()->{
     try{
      ParagraphSnapshot saved=ParagraphSnapshot.cached(api,a.bookId,body);
-     if(saved!=null||!online.getAsBoolean()){a.handler.post(()->finish(saved));return;}
+     boolean unavailable=saved==null&&!online.getAsBoolean();
+     boolean allowStartupRetry=unavailable&&opening&&android.provider.Settings.Global.getInt(
+         a.getContentResolver(),android.provider.Settings.Global.AIRPLANE_MODE_ON,0)==0;
+     if(saved!=null||unavailable&&!allowStartupRetry&&!reading){a.handler.post(()->finish(saved));return;}
      a.handler.post(this::fetch);
     }catch(Exception e){a.handler.post(()->finish(null));}
    });
   }
   void fetch(){
    if(!live())return;
-   fetching=true;releaseText();
+   waitingForNetwork=false;fetching=true;releaseText();
    ParagraphSnapshot prior=latest;
    streams.execute(()->{
     if(!live())return;
     try{
-     if(!online.getAsBoolean()){a.handler.post(this::interrupted);return;}
+     if(!online.getAsBoolean()){a.handler.post(()->{waitingForNetwork=true;interrupted();});return;}
      if(mapping==null)mapping=api.metadata(a.bookId,id,this::live);
      if(!live())return;
      if(!id.equals(mapping.optString("id"))||!body.optString("text").equals(mapping.optString("text"))||
@@ -160,9 +174,11 @@ final class ParagraphComments {
  void forget(String id){
   if(attempt!=null&&attempt.id.equals(id))attempt.cancel();
   if(ahead!=null&&ahead.id.equals(id))ahead.cancel();
+  if(suspended!=null&&suspended.id.equals(id))suspended=null;
   session.forget(id);snapshots.remove(id);
  }
  void beforeEntry(JSONObject body,int offset,Ready entry){
+  suspended=null;
   if(ahead!=null){
    if(a.settings.comments&&ReaderActivity.sameEdition(body,ahead.body)){
     if(attempt!=null)attempt.cancel();
@@ -321,6 +337,37 @@ final class ParagraphComments {
  void closeImage(){if(imageLayer!=null&&layer!=null)layer.removeView(imageLayer);imageLayer=null;}
  boolean back(){if(imageLayer!=null){closeImage();return true;}if(layer!=null){dismiss();return true;}return false;}
  void dismiss(){panelGeneration++;nearbyGeneration++;nearbyWindow="";pageEpoch++;loading=false;panelPages.clear();cache().prune();closeImage();if(layer!=null)a.root.removeView(layer);layer=null;panel=null;rows=null;footer=null;status=null;emptyState=null;commentList=null;adapter=null;displayed.clear();}
- void pause(){stopWarm();if(ahead!=null)ahead.cancel();if(attempt!=null)attempt.finish(null);dismiss();worker.getQueue().clear();}
+ void pause(){
+  stopWarm();
+  if(ahead!=null)ahead.cancel();
+  if(closed||a.foreground)suspended=null;
+  if(attempt!=null){
+   if(!closed&&!a.foreground){
+    // Do not turn an interrupted entry into a permanent no-bubble session decision.
+    suspended=attempt;
+    attempt.cancel();
+   }else attempt.finish(null);
+  }
+  dismiss();worker.getQueue().clear();
+ }
+ void resume(){
+  Attempt old=suspended;suspended=null;
+  if(old==null||closed||attempt!=null)return;
+  if(!a.settings.comments){if(old.entry!=null)old.entry.accept(null,false);return;}
+  JSONObject body=old.body;
+  if(old.reading){
+   boolean pending=a.pendingChapter!=null;
+   body=pending?a.pendingChapter:a.chapter;
+   if(body==null||!old.id.equals(body.optString("id"))||!old.body.optString("text").equals(body.optString("text"))
+       ||!old.body.optString("item_version").isEmpty()&&!ReaderActivity.sameEdition(old.body,body)
+       ||(pending?!a.pendingReserve:mappingStale||!reserved(body)))return;
+   ParagraphSnapshot value=pending?a.pendingBubbles:current;
+   if(value!=null&&!value.partial)return;
+  }
+  Attempt resumed=new Attempt(body,old.entry);
+  resumed.reading=old.reading;resumed.offset=old.offset;resumed.failures=old.failures;
+  if(old.latest!=null&&old.latest.matches(body))resumed.latest=old.latest;
+  resumed.start();
+ }
  void close(){closed=true;pause();worker.shutdownNow();streams.shutdownNow();unregisterNetwork();}
 }

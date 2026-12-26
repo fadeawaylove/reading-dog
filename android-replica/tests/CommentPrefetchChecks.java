@@ -235,6 +235,30 @@ public final class CommentPrefetchChecks extends Instrumentation {
   local.trim(0);local.restore(changed,comments.api);
   ok(local.find(changed)==null,"disk recovery requires exact original text");
  }
+ void interruptedEntry()throws Exception{
+  String key=ParagraphCommentApi.key("stats",BOOK,CHAPTER,"v1","","");
+  comments.api.cache.getWritableDatabase().delete("cache","k=?",new String[]{key});
+  CountDownLatch started=new CountDownLatch(1),release=new CountDownLatch(1);
+  AtomicInteger calls=new AtomicInteger();
+  comments.api.remote=(method,request)->{
+   if(!"comments/confirmed".equals(method))return remote(method,request);
+   if(calls.incrementAndGet()==1){
+    started.countDown();release.await(4,TimeUnit.SECONDS);
+    return new JSONObject().put("0",999);
+   }
+   return statistics;
+  };
+  ui(()->{comments.forget(CHAPTER);reader.open(0,0);});ready();
+  ok(started.await(3,TimeUnit.SECONDS)&&comments.counts.isEmpty(),"entry pending before background");
+  ReaderSurface.Frame before=reader.surface.frame;int anchor=reader.anchor;String op=version();
+  ui(()->callActivityOnPause(reader));
+  release.countDown();
+  ui(()->callActivityOnResume(reader));ready();
+  until(()->comments.counts.size()==80,"interrupted entry recovers on original page");
+  ok(calls.get()==2&&comments.counts.get(0)==80&&reader.surface.frame==before&&anchor==reader.anchor&&op.equals(version()),
+      "resume recovers only interrupted bubbles, no stale response, page replacement or sync write");
+  comments.api.remote=this::remote;
+ }
  void progressive()throws Exception{
   String key=ParagraphCommentApi.key("stats",BOOK,CHAPTER,"v1","","");
   comments.api.cache.getWritableDatabase().delete("cache","k=?",new String[]{key});
@@ -402,5 +426,5 @@ public final class CommentPrefetchChecks extends Instrumentation {
   }finally{live.set(false);if(NetworkWork.readingRequests.get()>0)NetworkWork.readingRequests.decrementAndGet();queue.shutdownNow();api.cache.close();store.close();}
  }
  void cleanup(){try{for(CountDownLatch latch:held.values())latch.countDown();if(reader!=null)ui(()->reader.finish());if(library!=null){SQLiteDatabase db=library.getWritableDatabase();db.beginTransaction();try{for(String table:new String[]{"books","progress","directories","chapters","bookmarks","library_updates","sync_state","sync_outbox","sync_deferred"})db.delete(table,(table.equals("books")?"id":"book")+"=?",new String[]{BOOK});db.setTransactionSuccessful();}finally{db.endTransaction();}library.close();}SyncEngine.activeBook="";}catch(Exception ignored){}}
- public void onStart(){SyncEngine engine=SyncEngine.get(getTargetContext());SyncEngine.Remote original=engine.remote;engine.remote=(path,body)->{if(path.endsWith("time"))return new JSONObject().put("server_time",System.currentTimeMillis());JSONArray ack=new JSONArray();for(int i=0;i<body.getJSONArray("operations").length();i++)ack.put(body.getJSONArray("operations").getJSONObject(i).getString("id"));return new JSONObject().put("ack",ack).put("changes",new JSONArray()).put("cursor",0).put("more",false);};Throwable failure=null;try{if(!Build.MODEL.contains("sdk"))throw new AssertionError("isolated emulator only");setup();if(measure)coldTrials();else{chapterBubbles();progressive();int anchor=reader.anchor;String op=version();pageAhead();shortList();staleOffline();lateAndVersion();revalidate();nearby();ok(reader.anchor==anchor&&op.equals(version()),"all comment caching leaves chapter/character anchor and synchronized progress untouched");queueAndFailure();imageSlots();slowPrefetch();cacheLimit();}}catch(Throwable e){failure=e;}finally{cleanup();engine.remote=original;}Bundle b=new Bundle();b.putString("stream",failure==null?"PASS "+checks+" comment prefetch checks":"FAIL "+android.util.Log.getStackTraceString(failure));finish(failure==null?0:1,b);}
+ public void onStart(){SyncEngine engine=SyncEngine.get(getTargetContext());SyncEngine.Remote original=engine.remote;engine.remote=(path,body)->{if(path.endsWith("time"))return new JSONObject().put("server_time",System.currentTimeMillis());JSONArray ack=new JSONArray();for(int i=0;i<body.getJSONArray("operations").length();i++)ack.put(body.getJSONArray("operations").getJSONObject(i).getString("id"));return new JSONObject().put("ack",ack).put("changes",new JSONArray()).put("cursor",0).put("more",false);};Throwable failure=null;try{if(!Build.MODEL.contains("sdk"))throw new AssertionError("isolated emulator only");setup();if(measure)coldTrials();else{chapterBubbles();interruptedEntry();progressive();int anchor=reader.anchor;String op=version();pageAhead();shortList();staleOffline();lateAndVersion();revalidate();nearby();ok(reader.anchor==anchor&&op.equals(version()),"all comment caching leaves chapter/character anchor and synchronized progress untouched");queueAndFailure();imageSlots();slowPrefetch();cacheLimit();}}catch(Throwable e){failure=e;}finally{cleanup();engine.remote=original;}Bundle b=new Bundle();b.putString("stream",failure==null?"PASS "+checks+" comment prefetch checks":"FAIL "+android.util.Log.getStackTraceString(failure));finish(failure==null?0:1,b);}
 }
